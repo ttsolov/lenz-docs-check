@@ -1,0 +1,51 @@
+name: Lenz docs fact check
+description: Fact-check the Markdown paragraphs changed in a pull request with Lenz, and comment the findings.
+author: Tsvetozar Tsolov
+branding:
+  icon: check-circle
+  color: blue
+
+inputs:
+  lenz-api-key:
+    description: Lenz API key (lenz_…). Store it as a repository secret.
+    required: true
+  github-token:
+    description: Token used to post the PR comment. Needs `pull-requests: write`.
+    default: ${{ github.token }}
+  files:
+    description: Comma-separated glob patterns of files to check.
+    default: "**/*.md,*.md"
+  scope:
+    description: "`changed` sends only the paragraphs touched by the PR; `full` sends whole files."
+    default: changed
+  max-checks:
+    description: Most Lenz checks per file. Caps the cost of one run.
+    default: "15"
+  max-files:
+    description: Most files checked per run.
+    default: "10"
+  fail-on:
+    description: "`none` (report only), `fix` (fail on findings to fix) or `review` (fail on fix or review)."
+    default: none
+  comment:
+    description: Post or update one PR comment with the findings.
+    default: "true"
+  timeout:
+    description: Seconds to wait for each Lenz review.
+    default: "600"
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: python3 "${{ github.action_path }}/lenz_check.py"
+      env:
+        INPUT_LENZ_API_KEY: ${{ inputs.lenz-api-key }}
+        INPUT_GITHUB_TOKEN: ${{ inputs.github-token }}
+        INPUT_FILES: ${{ inputs.files }}
+        INPUT_SCOPE: ${{ inputs.scope }}
+        INPUT_MAX_CHECKS: ${{ inputs.max-checks }}
+        INPUT_MAX_FILES: ${{ inputs.max-files }}
+        INPUT_FAIL_ON: ${{ inputs.fail-on }}
+        INPUT_COMMENT: ${{ inputs.comment }}
+        INPUT_TIMEOUT: ${{ inputs.timeout }}
