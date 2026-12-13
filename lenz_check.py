@@ -200,6 +200,9 @@ def triage_of(f: dict) -> str:
     t = (f.get("triage") or "").lower()
     if t in TRIAGE_ORDER:
         return t
+    if f.get("is_issue") is False and f.get("verdict"):
+        v = f["verdict"].lower()
+        return "not_checked" if ("no public" in v or "not checked" in v) else "ok"
     v = (f.get("verdict") or f.get("finding_label") or "").lower()
     if not v or "not checked" in v or "no public source" in v or "unverifiable" in v:
         return "not_checked"
@@ -215,7 +218,7 @@ def triage_of(f: dict) -> str:
 def describe_shape(value, depth: int = 0) -> str:
     """Field names and types only (never content), to diagnose a format mismatch from the log."""
     if isinstance(value, dict):
-        if depth >= 3:
+        if depth >= 4:
             return "{…}"
         return "{" + ", ".join(f"{k}: {describe_shape(v, depth + 1)}" for k, v in sorted(value.items())) + "}"
     if isinstance(value, list):
@@ -223,9 +226,44 @@ def describe_shape(value, depth: int = 0) -> str:
     return type(value).__name__
 
 
+def findings_of(result: dict) -> list[dict]:
+    """One flat dict per checked claim, from either response format.
+
+    The MCP tool returns `findings`. The REST API returns `claims` (each with
+    nested `result`, `assessment` and `verification` objects) plus `issues`,
+    the claims with a problem, keyed by `claim_index`. Nested values are
+    layered so the most specific one wins: verification < assessment <
+    result < the claim itself < its issue entry.
+    """
+    if result.get("findings"):
+        return list(result["findings"])
+    issues = {i.get("claim_index"): i for i in result.get("issues") or [] if isinstance(i, dict)}
+    out = []
+    for c in result.get("claims") or []:
+        if not isinstance(c, dict):
+            continue
+        flat: dict = {}
+        for layer in ("verification", "assessment", "result"):
+            if isinstance(c.get(layer), dict):
+                flat.update({k: v for k, v in c[layer].items() if v not in (None, "", [], {})})
+        flat.update({k: v for k, v in c.items() if v not in (None, "", [], {})})
+        issue = issues.get(c.get("index"))
+        if issue:
+            flat.update({k: v for k, v in issue.items() if v not in (None, "", [], {})})
+            flat.setdefault("is_issue", True)
+        flat.setdefault("statement", flat.get("claim") if isinstance(flat.get("claim"), str) else "")
+        if "suggestion" not in flat:
+            edits = flat.get("suggested_edits")
+            rewrite = flat.get("suggested_rewrite") or (edits.get("rewrite") if isinstance(edits, dict) else None)
+            if rewrite:
+                flat["suggestion"] = {"rewrite": rewrite}
+        out.append(flat)
+    return out
+
+
 def rows_from(result: dict, ex: Excerpt) -> list[Row]:
     rows = []
-    for f in result.get("findings") or []:
+    for f in findings_of(result):
         pos = (f.get("positions") or [{}])[0]
         sug = f.get("suggestion") or {}
         fact = f.get("fact") if isinstance(f.get("fact"), dict) else {}
@@ -244,7 +282,7 @@ def rows_from(result: dict, ex: Excerpt) -> list[Row]:
                 statement=statement,
                 rationale=(f.get("rationale") or f.get("reason") or "").strip(),
                 suggestion=(sug.get("rewrite") or "").strip() if isinstance(sug, dict) else str(sug).strip(),
-                url=f.get("lenz_url") or f.get("url") or fact.get("url") or "",
+                url=f.get("lenz_url") or f.get("url") or f.get("verification_url") or fact.get("url") or "",
             )
         )
     return rows
@@ -383,7 +421,7 @@ def main() -> int:
         print(f"{path}: sending {len(ex.text)} characters to Lenz…")
         result = review(ex.text, key, max_checks, timeout)
         print(f"{path}: Lenz review {result.get('review_id')} shape: {describe_shape(result)}")
-        checks += int(result.get("credits_charged") or result.get("checks_used") or 0)
+        checks += int(result.get("credits_charged") or (result.get("credits") or {}).get("charged") or 0)
         rows += rows_from(result, ex)
 
     annotate(rows)
