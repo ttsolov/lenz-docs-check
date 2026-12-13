@@ -61,6 +61,7 @@ jobs:
 | `scope` | `changed` | `changed`: only touched paragraphs. `full`: whole files. |
 | `max-checks` | `15` | Most Lenz checks per file. Caps the cost of a run. |
 | `max-files` | `10` | Most files per run. |
+| `max-citations` | `10` | Most citations to end-of-document sources (footnotes, reference links, a numbered References list) checked per file, one check each. `0` turns it off. |
 | `fail-on` | `none` | `none` (report only), `fix`, or `review` (fail on fix or review). |
 | `comment` | `true` | Post or update the PR comment. |
 | `github-token` | `github.token` | Needs `pull-requests: write` to comment. |
@@ -123,7 +124,6 @@ The tests run the full flow against a local fake Lenz server and a throwaway git
 ## Roadmap
 
 - Cache verdicts by claim, so re-runs do not pay again for unchanged statements.
-- Check the citations in a reference list at the end of a document.
 - Optional `supplied_sources`, to check docs against your own references.
 - Back off and retry on rate limits.
 
