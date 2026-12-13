@@ -212,11 +212,15 @@ def triage_of(f: dict) -> str:
     return "review"
 
 
-def describe_shape(result: dict) -> str:
-    """Field names only (never content), so a format mismatch can be diagnosed from the log."""
-    findings = result.get("findings") or []
-    first = sorted(findings[0]) if findings and isinstance(findings[0], dict) else []
-    return f"top-level keys {sorted(result)}; {len(findings)} findings; first finding keys {first}"
+def describe_shape(value, depth: int = 0) -> str:
+    """Field names and types only (never content), to diagnose a format mismatch from the log."""
+    if isinstance(value, dict):
+        if depth >= 3:
+            return "{…}"
+        return "{" + ", ".join(f"{k}: {describe_shape(v, depth + 1)}" for k, v in sorted(value.items())) + "}"
+    if isinstance(value, list):
+        return f"[{len(value)} x {describe_shape(value[0], depth + 1)}]" if value else "[]"
+    return type(value).__name__
 
 
 def rows_from(result: dict, ex: Excerpt) -> list[Row]:
@@ -378,7 +382,7 @@ def main() -> int:
             continue
         print(f"{path}: sending {len(ex.text)} characters to Lenz…")
         result = review(ex.text, key, max_checks, timeout)
-        print(f"{path}: Lenz returned {describe_shape(result)}")
+        print(f"{path}: Lenz review {result.get('review_id')} shape: {describe_shape(result)}")
         checks += int(result.get("credits_charged") or result.get("checks_used") or 0)
         rows += rows_from(result, ex)
 
