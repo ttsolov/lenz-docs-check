@@ -161,3 +161,20 @@ def test_end_to_end(tmp_path, monkeypatch):
     assert "`docs/p.md:6`" in out  # finding mapped back to the changed line
     assert "Checks used: 2" in out
     assert code == 1  # fail-on: fix
+
+
+def test_triage_falls_back_to_verdict_and_fact_url():
+    ex = lc.build_excerpt("a.md", "Paris is the capital of Germany.", None)
+    rows = lc.rows_from(
+        {"findings": [
+            {"statement": "Paris is the capital of Germany.", "verdict": "False", "confidence": "high",
+             "rationale": "It is France.", "fact": {"url": "https://lenz.io/f/1"}},
+            {"statement": "x", "verdict": "Mostly true"},
+            {"statement": "y", "verdict": "No public source"},
+            {"statement": "z", "verdict": "Accurate"},
+        ]},
+        ex,
+    )
+    assert [r.triage for r in rows] == ["fix", "review", "not_checked", "ok"]
+    assert rows[0].url == "https://lenz.io/f/1"
+    assert rows[0].line == 1
