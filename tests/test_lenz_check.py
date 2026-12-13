@@ -161,3 +161,61 @@ def test_end_to_end(tmp_path, monkeypatch):
     assert "`docs/p.md:6`" in out  # finding mapped back to the changed line
     assert "Checks used: 2" in out
     assert code == 1  # fail-on: fix
+
+
+def test_triage_falls_back_to_verdict_and_fact_url():
+    ex = lc.build_excerpt("a.md", "Paris is the capital of Germany.", None)
+    rows = lc.rows_from(
+        {"findings": [
+            {"statement": "Paris is the capital of Germany.", "verdict": "False", "confidence": "high",
+             "rationale": "It is France.", "fact": {"url": "https://lenz.io/f/1"}},
+            {"statement": "x", "verdict": "Mostly true"},
+            {"statement": "y", "verdict": "No public source"},
+            {"statement": "z", "verdict": "Accurate"},
+        ]},
+        ex,
+    )
+    assert [r.triage for r in rows] == ["fix", "review", "not_checked", "ok"]
+    assert rows[0].url == "https://lenz.io/f/1"
+    assert rows[0].line == 1
+
+
+def test_yaml_files_parse():
+    yaml = __import__("pytest").importorskip("yaml")
+    root = Path(__file__).resolve().parent.parent
+    for f in [root / "action.yml", *root.glob(".github/workflows/*.yml"), *root.glob("examples/*.yml")]:
+        assert isinstance(yaml.safe_load(f.read_text()), dict), f
+
+
+def test_glob_match_double_star_spans_zero_or_more_folders():
+    assert lc.glob_match("docs/a.md", "docs/**/*.md")
+    assert lc.glob_match("docs/x/y/a.md", "docs/**/*.md")
+    assert lc.glob_match("README.md", "**/*.md")
+    assert lc.glob_match("README.md", "*.md")
+    assert not lc.glob_match("docs/a.md", "*.md")
+    assert not lc.glob_match("src/a.md", "docs/**/*.md")
+
+
+def test_rest_format_claims_and_issues():
+    text = "Python was first released in 1991. The Great Wall is visible from the Moon."
+    ex = lc.build_excerpt("a.md", text, None)
+    result = {
+        "credits": {"charged": 2},
+        "claims": [
+            {"index": 0, "claim": "Python was first released in 1991.",
+             "positions": [{"start": 0, "end": 34, "text": "Python was first released in 1991."}],
+             "result": {"verdict": "True", "confidence": "high", "is_issue": False}},
+            {"index": 1, "claim": "The Great Wall is visible from the Moon.",
+             "positions": [{"start": 35, "end": 75}], "result": {}},
+        ],
+        "issues": [
+            {"claim_index": 1, "claim": "The Great Wall is visible from the Moon.", "verdict": "False",
+             "confidence": "high", "rationale": "Too narrow.", "suggested_rewrite": "It is not visible.",
+             "verification_url": "https://lenz.io/workbench/x"},
+        ],
+    }
+    rows = lc.rows_from(result, ex)
+    assert [r.triage for r in rows] == ["ok", "fix"]
+    assert rows[1].suggestion == "It is not visible."
+    assert rows[1].url == "https://lenz.io/workbench/x"
+    assert rows[1].rationale == "Too narrow."
