@@ -1,8 +1,8 @@
 name: Lenz docs fact check
-description: Fact-check the Markdown paragraphs changed in a pull request with Lenz, and comment the findings.
+description: Fact-check the Markdown changed in a pull request with the Lenz API. One PR comment, line notes. Unofficial.
 author: Tsvetozar Tsolov
 branding:
-  icon: check-circle
+  icon: eye
   color: blue
 
 inputs:
@@ -34,10 +34,25 @@ inputs:
     description: Seconds to wait for each Lenz review.
     default: "600"
 
+outputs:
+  fix:
+    description: Number of findings to fix.
+    value: ${{ steps.check.outputs.fix }}
+  review:
+    description: Number of findings to review.
+    value: ${{ steps.check.outputs.review }}
+  ok:
+    description: Number of statements checked and found fine.
+    value: ${{ steps.check.outputs.ok }}
+  checks:
+    description: Lenz checks (credits) charged for this run.
+    value: ${{ steps.check.outputs.checks }}
+
 runs:
   using: composite
   steps:
-    - shell: bash
+    - id: check
+      shell: bash
       run: python3 "${{ github.action_path }}/lenz_check.py"
       env:
         INPUT_LENZ_API_KEY: ${{ inputs.lenz-api-key }}

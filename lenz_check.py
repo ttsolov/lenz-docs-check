@@ -442,6 +442,9 @@ def main() -> int:
 
     fixes = sum(r.triage == "fix" for r in rows)
     reviews = sum(r.triage == "review" for r in rows)
+    if os.environ.get("GITHUB_OUTPUT"):
+        with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+            fh.write(f"fix={fixes}\nreview={reviews}\nok={len(rows) - fixes - reviews}\nchecks={checks}\n")
     if (fail_on == "fix" and fixes) or (fail_on == "review" and fixes + reviews):
         print(f"::error::Lenz found {fixes} to fix and {reviews} to review (fail-on: {fail_on}).")
         return 1

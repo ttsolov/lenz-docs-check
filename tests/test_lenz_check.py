@@ -138,6 +138,7 @@ def test_end_to_end(tmp_path, monkeypatch):
     run(["git", "commit", "-qam", "change"], repo)
 
     summary = tmp_path / "summary.md"
+    outputs = tmp_path / "outputs"
     monkeypatch.chdir(repo)
     monkeypatch.setattr(lc, "API", f"http://127.0.0.1:{server.server_port}")
     monkeypatch.setattr(lc.time, "sleep", lambda s: None)
@@ -147,6 +148,7 @@ def test_end_to_end(tmp_path, monkeypatch):
         "INPUT_HEAD": "HEAD",
         "INPUT_FAIL_ON": "fix",
         "GITHUB_STEP_SUMMARY": str(summary),
+        "GITHUB_OUTPUT": str(outputs),
     }.items():
         monkeypatch.setenv(k, v)
     monkeypatch.delenv("GITHUB_EVENT_PATH", raising=False)
@@ -161,6 +163,7 @@ def test_end_to_end(tmp_path, monkeypatch):
     assert "`docs/p.md:6`" in out  # finding mapped back to the changed line
     assert "Checks used: 2" in out
     assert code == 1  # fail-on: fix
+    assert "fix=1\n" in outputs.read_text() and "checks=2\n" in outputs.read_text()
 
 
 def test_triage_falls_back_to_verdict_and_fact_url():
