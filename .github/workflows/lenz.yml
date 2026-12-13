@@ -23,5 +23,6 @@ jobs:
           lenz-api-key: ${{ secrets.LENZ_API_KEY }}
           files: "docs/**/*.md"
           max-checks: 5
+          max-citations: 5
           max-files: 2
           fail-on: none
