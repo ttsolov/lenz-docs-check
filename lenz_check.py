@@ -140,13 +140,20 @@ def lenz(method: str, path: str, key: str, body: dict | None = None) -> dict:
 
 def review(text: str, key: str, max_checks: int, timeout: int) -> dict:
     job = lenz("POST", "/review", key, {"text": text, "max_checks": max_checks, "suggest_edits": True})
-    review_id = job["review_id"]
+    review_id = job.get("review_id") or job.get("id")
+    if not review_id:
+        raise SystemExit(f"Lenz API POST /review returned no review_id; keys: {sorted(job)}")
+    if job.get("status") in ("completed", "failed"):
+        return job
     deadline = time.time() + timeout
     wait = 5
     while time.time() < deadline:
         time.sleep(wait)
         res = lenz("GET", f"/reviews/{review_id}", key)
-        if res.get("status") in ("completed", "failed"):
+        if res.get("status") == "failed":
+            print(f"::warning::Lenz review {review_id} failed: {res.get('error') or res.get('message') or 'no reason given'}")
+            return res
+        if res.get("status") == "completed":
             return res
         wait = max(3, int(res.get("poll_after_seconds") or 5))
     raise SystemExit(f"Lenz review {review_id} did not finish in {timeout}s")
@@ -168,22 +175,52 @@ class Row:
     url: str
 
 
+def triage_of(f: dict) -> str:
+    """Use Lenz's triage when it sends one, else derive it from the verdict label."""
+    t = (f.get("triage") or "").lower()
+    if t in TRIAGE_ORDER:
+        return t
+    v = (f.get("verdict") or f.get("finding_label") or "").lower()
+    if not v or "not checked" in v or "no public source" in v or "unverifiable" in v:
+        return "not_checked"
+    if "mostly" in v or "partly" in v or "mixed" in v or "misleading" in v or "unclear" in v:
+        return "review"
+    if "false" in v or "inaccurate" in v or "incorrect" in v or "wrong" in v:
+        return "fix"
+    if "true" in v or "accurate" in v or "correct" in v or "supported" in v:
+        return "ok"
+    return "review"
+
+
+def describe_shape(result: dict) -> str:
+    """Field names only (never content), so a format mismatch can be diagnosed from the log."""
+    findings = result.get("findings") or []
+    first = sorted(findings[0]) if findings and isinstance(findings[0], dict) else []
+    return f"top-level keys {sorted(result)}; {len(findings)} findings; first finding keys {first}"
+
+
 def rows_from(result: dict, ex: Excerpt) -> list[Row]:
     rows = []
     for f in result.get("findings") or []:
         pos = (f.get("positions") or [{}])[0]
         sug = f.get("suggestion") or {}
+        fact = f.get("fact") if isinstance(f.get("fact"), dict) else {}
+        statement = (f.get("statement") or pos.get("text") or f.get("reference") or "").strip()
+        start = pos.get("start")
+        if start is None and statement:
+            found = ex.text.find(statement[:60])
+            start = found if found >= 0 else None
         rows.append(
             Row(
                 path=ex.path,
-                line=ex.line_at(pos.get("start")),
-                triage=f.get("triage") or "review",
+                line=ex.line_at(start),
+                triage=triage_of(f),
                 verdict=f.get("verdict") or f.get("finding_label") or "",
                 confidence=f.get("confidence") or "",
-                statement=(f.get("statement") or pos.get("text") or f.get("reference") or "").strip(),
+                statement=statement,
                 rationale=(f.get("rationale") or f.get("reason") or "").strip(),
-                suggestion=(sug.get("rewrite") or "").strip() if isinstance(sug, dict) else "",
-                url=f.get("lenz_url") or f.get("url") or "",
+                suggestion=(sug.get("rewrite") or "").strip() if isinstance(sug, dict) else str(sug).strip(),
+                url=f.get("lenz_url") or f.get("url") or fact.get("url") or "",
             )
         )
     return rows
@@ -321,7 +358,8 @@ def main() -> int:
             continue
         print(f"{path}: sending {len(ex.text)} characters to Lenz…")
         result = review(ex.text, key, max_checks, timeout)
-        checks += int(result.get("credits_charged") or 0)
+        print(f"{path}: Lenz returned {describe_shape(result)}")
+        checks += int(result.get("credits_charged") or result.get("checks_used") or 0)
         rows += rows_from(result, ex)
 
     annotate(rows)
