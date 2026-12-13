@@ -2,6 +2,16 @@
 
 All notable changes to this action. Versions follow [semantic versioning](https://semver.org); the `v1` tag always points to the latest `v1.x.y` release.
 
+## [1.1.0] - 2026-12-13
+
+### Added
+- Citations to sources listed at the end of a document are checked: footnotes (`[^1]`), reference-style links (`[text][label]`) and numbered lists under a References, Sources or Bibliography heading. Each citing sentence is sent with its source to Lenz's citation verifier. A changed source definition re-checks every sentence that cites it.
+- Input `max-citations` (default 10, `0` turns it off).
+- When a citation is not checked, the comment says why.
+
+### Fixed
+- An `Unsupported` citation verdict is no longer read as ok.
+
 ## [1.0.1] - 2026-12-13
 
 First release that works against the real Lenz API. Use this instead of 1.0.0.
