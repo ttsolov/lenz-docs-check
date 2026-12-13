@@ -320,6 +320,8 @@ def test_citation_verdicts_triage():
     ])
     assert [r.triage for r in rows] == ["ok", "review", "fix", "fix", "not_checked"]
     assert rows[0].source == "[[1]](https://x)"
+    rows[4].rationale = "The page could not be read (bot blocked)."
+    assert "Why: The page could not be read (bot blocked)." in lc.render(rows, files=1, checks=5)
 
 
 def test_end_to_end_checks_citations_to_end_of_document_sources(tmp_path, monkeypatch):

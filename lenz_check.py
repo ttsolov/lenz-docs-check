@@ -648,7 +648,8 @@ def render(rows: list[Row], files: int, checks: int, notes: list[str] | None = N
         for r in ok:
             where = f"{r.path}:{r.line}" if r.line else r.path
             cites = f" (cites {r.source})" if r.source else ""
-            out.append(f"- `{where}` {r.verdict}: {_cell(r.statement, 160)}{cites}")
+            why = f" Why: {_cell(r.rationale, 200)}" if r.triage == "not_checked" and r.rationale else ""
+            out.append(f"- `{where}` {r.verdict}: {_cell(r.statement, 160)}{cites}{why}")
         out += ["", "</details>", ""]
     for note in notes or []:
         out += [f"<sub>{note}</sub>", ""]
