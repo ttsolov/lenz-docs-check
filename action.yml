@@ -24,6 +24,9 @@ inputs:
   max-files:
     description: Most files checked per run.
     default: "10"
+  max-citations:
+    description: Most citations to end-of-document sources (footnotes, reference links, a numbered References list) checked per file, one check each. 0 turns it off.
+    default: "10"
   fail-on:
     description: "`none` (report only), `fix` (fail on findings to fix) or `review` (fail on fix or review)."
     default: none
@@ -61,6 +64,7 @@ runs:
         INPUT_SCOPE: ${{ inputs.scope }}
         INPUT_MAX_CHECKS: ${{ inputs.max-checks }}
         INPUT_MAX_FILES: ${{ inputs.max-files }}
+        INPUT_MAX_CITATIONS: ${{ inputs.max-citations }}
         INPUT_FAIL_ON: ${{ inputs.fail-on }}
         INPUT_COMMENT: ${{ inputs.comment }}
         INPUT_TIMEOUT: ${{ inputs.timeout }}
