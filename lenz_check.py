@@ -9,7 +9,6 @@ Standard library only, so the action needs no install step.
 """
 from __future__ import annotations
 
-import fnmatch
 import json
 import os
 import re
@@ -107,13 +106,34 @@ def build_excerpt(path: str, content: str, changed: set[int] | None) -> Excerpt:
     return ex
 
 
+def glob_match(path: str, pattern: str) -> bool:
+    """Match a repo path against a glob the way GitHub's `paths:` filter does.
+
+    `*` stays inside one folder, `**/` spans zero or more folders, so
+    `docs/**/*.md` matches both `docs/a.md` and `docs/x/y/a.md`.
+    """
+    rx, i = "", 0
+    while i < len(pattern):
+        if pattern.startswith("**/", i):
+            rx, i = rx + "(?:.*/)?", i + 3
+        elif pattern.startswith("**", i):
+            rx, i = rx + ".*", i + 2
+        elif pattern[i] == "*":
+            rx, i = rx + "[^/]*", i + 1
+        elif pattern[i] == "?":
+            rx, i = rx + "[^/]", i + 1
+        else:
+            rx, i = rx + re.escape(pattern[i]), i + 1
+    return re.fullmatch(rx, path) is not None
+
+
 def git(*args: str) -> str:
     return subprocess.run(["git", *args], check=True, capture_output=True, text=True).stdout
 
 
 def changed_markdown(base: str, head: str, patterns: list[str]) -> list[str]:
     out = git("diff", "--name-only", "--diff-filter=AM", f"{base}...{head}")
-    return [p for p in out.splitlines() if any(fnmatch.fnmatch(p, pat) for pat in patterns)]
+    return [p for p in out.splitlines() if any(glob_match(p, pat) for pat in patterns)]
 
 
 # --------------------------------------------------------------------------- Lenz
@@ -140,13 +160,20 @@ def lenz(method: str, path: str, key: str, body: dict | None = None) -> dict:
 
 def review(text: str, key: str, max_checks: int, timeout: int) -> dict:
     job = lenz("POST", "/review", key, {"text": text, "max_checks": max_checks, "suggest_edits": True})
-    review_id = job["review_id"]
+    review_id = job.get("review_id") or job.get("id")
+    if not review_id:
+        raise SystemExit(f"Lenz API POST /review returned no review_id; keys: {sorted(job)}")
+    if job.get("status") in ("completed", "failed"):
+        return job
     deadline = time.time() + timeout
     wait = 5
     while time.time() < deadline:
         time.sleep(wait)
         res = lenz("GET", f"/reviews/{review_id}", key)
-        if res.get("status") in ("completed", "failed"):
+        if res.get("status") == "failed":
+            print(f"::warning::Lenz review {review_id} failed: {res.get('error') or res.get('message') or 'no reason given'}")
+            return res
+        if res.get("status") == "completed":
             return res
         wait = max(3, int(res.get("poll_after_seconds") or 5))
     raise SystemExit(f"Lenz review {review_id} did not finish in {timeout}s")
@@ -168,22 +195,94 @@ class Row:
     url: str
 
 
+def triage_of(f: dict) -> str:
+    """Use Lenz's triage when it sends one, else derive it from the verdict label."""
+    t = (f.get("triage") or "").lower()
+    if t in TRIAGE_ORDER:
+        return t
+    if f.get("is_issue") is False and f.get("verdict"):
+        v = f["verdict"].lower()
+        return "not_checked" if ("no public" in v or "not checked" in v) else "ok"
+    v = (f.get("verdict") or f.get("finding_label") or "").lower()
+    if not v or "not checked" in v or "no public source" in v or "unverifiable" in v:
+        return "not_checked"
+    if "mostly" in v or "partly" in v or "mixed" in v or "misleading" in v or "unclear" in v:
+        return "review"
+    if "false" in v or "inaccurate" in v or "incorrect" in v or "wrong" in v:
+        return "fix"
+    if "true" in v or "accurate" in v or "correct" in v or "supported" in v:
+        return "ok"
+    return "review"
+
+
+def describe_shape(value, depth: int = 0) -> str:
+    """Field names and types only (never content), to diagnose a format mismatch from the log."""
+    if isinstance(value, dict):
+        if depth >= 4:
+            return "{…}"
+        return "{" + ", ".join(f"{k}: {describe_shape(v, depth + 1)}" for k, v in sorted(value.items())) + "}"
+    if isinstance(value, list):
+        return f"[{len(value)} x {describe_shape(value[0], depth + 1)}]" if value else "[]"
+    return type(value).__name__
+
+
+def findings_of(result: dict) -> list[dict]:
+    """One flat dict per checked claim, from either response format.
+
+    The MCP tool returns `findings`. The REST API returns `claims` (each with
+    nested `result`, `assessment` and `verification` objects) plus `issues`,
+    the claims with a problem, keyed by `claim_index`. Nested values are
+    layered so the most specific one wins: verification < assessment <
+    result < the claim itself < its issue entry.
+    """
+    if result.get("findings"):
+        return list(result["findings"])
+    issues = {i.get("claim_index"): i for i in result.get("issues") or [] if isinstance(i, dict)}
+    out = []
+    for c in result.get("claims") or []:
+        if not isinstance(c, dict):
+            continue
+        flat: dict = {}
+        for layer in ("verification", "assessment", "result"):
+            if isinstance(c.get(layer), dict):
+                flat.update({k: v for k, v in c[layer].items() if v not in (None, "", [], {})})
+        flat.update({k: v for k, v in c.items() if v not in (None, "", [], {})})
+        issue = issues.get(c.get("index"))
+        if issue:
+            flat.update({k: v for k, v in issue.items() if v not in (None, "", [], {})})
+            flat.setdefault("is_issue", True)
+        flat.setdefault("statement", flat.get("claim") if isinstance(flat.get("claim"), str) else "")
+        if "suggestion" not in flat:
+            edits = flat.get("suggested_edits")
+            rewrite = flat.get("suggested_rewrite") or (edits.get("rewrite") if isinstance(edits, dict) else None)
+            if rewrite:
+                flat["suggestion"] = {"rewrite": rewrite}
+        out.append(flat)
+    return out
+
+
 def rows_from(result: dict, ex: Excerpt) -> list[Row]:
     rows = []
-    for f in result.get("findings") or []:
+    for f in findings_of(result):
         pos = (f.get("positions") or [{}])[0]
         sug = f.get("suggestion") or {}
+        fact = f.get("fact") if isinstance(f.get("fact"), dict) else {}
+        statement = (f.get("statement") or pos.get("text") or f.get("reference") or "").strip()
+        start = pos.get("start")
+        if start is None and statement:
+            found = ex.text.find(statement[:60])
+            start = found if found >= 0 else None
         rows.append(
             Row(
                 path=ex.path,
-                line=ex.line_at(pos.get("start")),
-                triage=f.get("triage") or "review",
+                line=ex.line_at(start),
+                triage=triage_of(f),
                 verdict=f.get("verdict") or f.get("finding_label") or "",
                 confidence=f.get("confidence") or "",
-                statement=(f.get("statement") or pos.get("text") or f.get("reference") or "").strip(),
+                statement=statement,
                 rationale=(f.get("rationale") or f.get("reason") or "").strip(),
-                suggestion=(sug.get("rewrite") or "").strip() if isinstance(sug, dict) else "",
-                url=f.get("lenz_url") or f.get("url") or "",
+                suggestion=(sug.get("rewrite") or "").strip() if isinstance(sug, dict) else str(sug).strip(),
+                url=f.get("lenz_url") or f.get("url") or f.get("verification_url") or fact.get("url") or "",
             )
         )
     return rows
@@ -321,8 +420,13 @@ def main() -> int:
             continue
         print(f"{path}: sending {len(ex.text)} characters to Lenz…")
         result = review(ex.text, key, max_checks, timeout)
-        checks += int(result.get("credits_charged") or 0)
-        rows += rows_from(result, ex)
+        checks += int(result.get("credits_charged") or (result.get("credits") or {}).get("charged") or 0)
+        found = rows_from(result, ex)
+        print(f"{path}: Lenz review {result.get('review_id')}: {len(found)} claims checked.")
+        if not found and result.get("status") == "completed":
+            # Most likely a response format this version does not know; field names help a bug report.
+            print(f"::warning::Lenz returned no claims for {path}. Response shape: {describe_shape(result)}")
+        rows += found
 
     annotate(rows)
     body = render(rows, len(files), checks)

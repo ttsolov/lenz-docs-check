@@ -10,7 +10,7 @@ inputs:
     description: Lenz API key (lenz_…). Store it as a repository secret.
     required: true
   github-token:
-    description: Token used to post the PR comment. Needs `pull-requests: write`.
+    description: "Token used to post the PR comment. Needs `pull-requests: write`."
     default: ${{ github.token }}
   files:
     description: Comma-separated glob patterns of files to check.
