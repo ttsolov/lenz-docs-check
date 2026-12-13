@@ -178,3 +178,10 @@ def test_triage_falls_back_to_verdict_and_fact_url():
     assert [r.triage for r in rows] == ["fix", "review", "not_checked", "ok"]
     assert rows[0].url == "https://lenz.io/f/1"
     assert rows[0].line == 1
+
+
+def test_yaml_files_parse():
+    yaml = __import__("pytest").importorskip("yaml")
+    root = Path(__file__).resolve().parent.parent
+    for f in [root / "action.yml", *root.glob(".github/workflows/*.yml"), *root.glob("examples/*.yml")]:
+        assert isinstance(yaml.safe_load(f.read_text()), dict), f
