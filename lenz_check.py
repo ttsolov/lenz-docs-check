@@ -9,7 +9,6 @@ Standard library only, so the action needs no install step.
 """
 from __future__ import annotations
 
-import fnmatch
 import json
 import os
 import re
@@ -107,13 +106,34 @@ def build_excerpt(path: str, content: str, changed: set[int] | None) -> Excerpt:
     return ex
 
 
+def glob_match(path: str, pattern: str) -> bool:
+    """Match a repo path against a glob the way GitHub's `paths:` filter does.
+
+    `*` stays inside one folder, `**/` spans zero or more folders, so
+    `docs/**/*.md` matches both `docs/a.md` and `docs/x/y/a.md`.
+    """
+    rx, i = "", 0
+    while i < len(pattern):
+        if pattern.startswith("**/", i):
+            rx, i = rx + "(?:.*/)?", i + 3
+        elif pattern.startswith("**", i):
+            rx, i = rx + ".*", i + 2
+        elif pattern[i] == "*":
+            rx, i = rx + "[^/]*", i + 1
+        elif pattern[i] == "?":
+            rx, i = rx + "[^/]", i + 1
+        else:
+            rx, i = rx + re.escape(pattern[i]), i + 1
+    return re.fullmatch(rx, path) is not None
+
+
 def git(*args: str) -> str:
     return subprocess.run(["git", *args], check=True, capture_output=True, text=True).stdout
 
 
 def changed_markdown(base: str, head: str, patterns: list[str]) -> list[str]:
     out = git("diff", "--name-only", "--diff-filter=AM", f"{base}...{head}")
-    return [p for p in out.splitlines() if any(fnmatch.fnmatch(p, pat) for pat in patterns)]
+    return [p for p in out.splitlines() if any(glob_match(p, pat) for pat in patterns)]
 
 
 # --------------------------------------------------------------------------- Lenz

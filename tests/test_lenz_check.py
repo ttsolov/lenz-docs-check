@@ -185,3 +185,12 @@ def test_yaml_files_parse():
     root = Path(__file__).resolve().parent.parent
     for f in [root / "action.yml", *root.glob(".github/workflows/*.yml"), *root.glob("examples/*.yml")]:
         assert isinstance(yaml.safe_load(f.read_text()), dict), f
+
+
+def test_glob_match_double_star_spans_zero_or_more_folders():
+    assert lc.glob_match("docs/a.md", "docs/**/*.md")
+    assert lc.glob_match("docs/x/y/a.md", "docs/**/*.md")
+    assert lc.glob_match("README.md", "**/*.md")
+    assert lc.glob_match("README.md", "*.md")
+    assert not lc.glob_match("docs/a.md", "*.md")
+    assert not lc.glob_match("src/a.md", "docs/**/*.md")
