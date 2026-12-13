@@ -194,3 +194,28 @@ def test_glob_match_double_star_spans_zero_or_more_folders():
     assert lc.glob_match("README.md", "*.md")
     assert not lc.glob_match("docs/a.md", "*.md")
     assert not lc.glob_match("src/a.md", "docs/**/*.md")
+
+
+def test_rest_format_claims_and_issues():
+    text = "Python was first released in 1991. The Great Wall is visible from the Moon."
+    ex = lc.build_excerpt("a.md", text, None)
+    result = {
+        "credits": {"charged": 2},
+        "claims": [
+            {"index": 0, "claim": "Python was first released in 1991.",
+             "positions": [{"start": 0, "end": 34, "text": "Python was first released in 1991."}],
+             "result": {"verdict": "True", "confidence": "high", "is_issue": False}},
+            {"index": 1, "claim": "The Great Wall is visible from the Moon.",
+             "positions": [{"start": 35, "end": 75}], "result": {}},
+        ],
+        "issues": [
+            {"claim_index": 1, "claim": "The Great Wall is visible from the Moon.", "verdict": "False",
+             "confidence": "high", "rationale": "Too narrow.", "suggested_rewrite": "It is not visible.",
+             "verification_url": "https://lenz.io/workbench/x"},
+        ],
+    }
+    rows = lc.rows_from(result, ex)
+    assert [r.triage for r in rows] == ["ok", "fix"]
+    assert rows[1].suggestion == "It is not visible."
+    assert rows[1].url == "https://lenz.io/workbench/x"
+    assert rows[1].rationale == "Too narrow."
