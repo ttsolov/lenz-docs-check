@@ -24,6 +24,9 @@ from dataclasses import dataclass, field
 
 API = os.environ.get("LENZ_API_URL", "https://lenz.io/api/v1")
 MARKER = "<!-- lenz-docs-check -->"
+# /check exists only from this API version on. /review keeps the account's
+# default version, whose response format the parser was tested against.
+CHECK_API_VERSION = "2026-10-11"
 HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 FENCE = re.compile(r"^\s*(```|~~~)")
 TRIAGE_ORDER = {"fix": 0, "review": 1, "not_checked": 2, "ok": 3}
@@ -379,16 +382,19 @@ def find_citations(path: str, content: str, changed: set[int] | None) -> tuple[l
 # --------------------------------------------------------------------------- Lenz
 
 
-def lenz(method: str, path: str, key: str, body: dict | None = None) -> dict:
+def lenz(method: str, path: str, key: str, body: dict | None = None, version: str | None = None) -> dict:
+    headers = {
+        "Authorization": f"Bearer {key}",
+        "Content-Type": "application/json",
+        "User-Agent": "lenz-docs-check",
+    }
+    if version:
+        headers["X-Lenz-API-Version"] = version
     req = urllib.request.Request(
         API + path,
         method=method,
         data=json.dumps(body).encode() if body is not None else None,
-        headers={
-            "Authorization": f"Bearer {key}",
-            "Content-Type": "application/json",
-            "User-Agent": "lenz-docs-check",
-        },
+        headers=headers,
     )
     try:
         with urllib.request.urlopen(req, timeout=60) as resp:
@@ -398,7 +404,7 @@ def lenz(method: str, path: str, key: str, body: dict | None = None) -> dict:
         raise SystemExit(f"Lenz API {method} {path} failed: HTTP {e.code} {detail}") from None
 
 
-def _wait(job: dict, kind: str, poll_path: str, key: str, timeout: int) -> dict:
+def _wait(job: dict, kind: str, poll_path: str, key: str, timeout: int, version: str | None = None) -> dict:
     """Poll a queued review or check until it ends, at the pace Lenz asks for."""
     job_id = job.get(f"{kind}_id") or job.get("id")
     if job.get("status") in ("completed", "failed", "cancelled"):
@@ -409,7 +415,7 @@ def _wait(job: dict, kind: str, poll_path: str, key: str, timeout: int) -> dict:
     wait = int(job.get("poll_after_seconds") or 5)
     while time.time() < deadline:
         time.sleep(max(3, wait))
-        res = lenz("GET", f"{poll_path}/{job_id}", key)
+        res = lenz("GET", f"{poll_path}/{job_id}", key, version=version)
         if res.get("status") in ("failed", "cancelled"):
             reason = res.get("failure") or res.get("error") or res.get("message") or "no reason given"
             print(f"::warning::Lenz {kind} {job_id} {res['status']}: {reason}")
@@ -435,8 +441,9 @@ def check_citations(cites: list[Citation], key: str, timeout: int) -> tuple[list
     charged = 0
     for n in range(0, len(cites), 20):
         batch = cites[n : n + 20]
-        job = lenz("POST", "/check", key, {"verifier": "citation", "items": [c.item() for c in batch]})
-        res = _wait(job, "check", "/checks", key, timeout)
+        body = {"verifier": "citation", "items": [c.item() for c in batch]}
+        job = lenz("POST", "/check", key, body, version=CHECK_API_VERSION)
+        res = _wait(job, "check", "/checks", key, timeout, version=CHECK_API_VERSION)
         charged += credits_of(res)
         findings = [f for f in res.get("findings") or [] if isinstance(f, dict)]
         by_index = {f.get("index"): f for f in findings if isinstance(f.get("index"), int)}
@@ -762,7 +769,12 @@ def main() -> int:
             continue
         if cites:
             print(f"{path}: checking {len(cites)} citation(s) to sources at the end of the document…")
-            pairs, charged = check_citations(cites, key, timeout)
+            try:
+                pairs, charged = check_citations(cites, key, timeout)
+            except SystemExit as e:  # the prose review already ran: report it rather than lose it
+                print(f"::warning::{path}: citation check failed: {e}")
+                notes.append(f"`{path}`: citations could not be checked ({_cell(str(e), 160)}).")
+                continue
             checks += charged
             rows += citation_rows(pairs)
 

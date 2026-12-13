@@ -82,6 +82,7 @@ class FakeLenz(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         assert self.headers["Authorization"] == "Bearer lenz_test"
         if self.path.endswith("/check"):
+            assert self.headers["X-Lenz-API-Version"] == "2026-10-11"
             FakeLenz.checks.append(body)
             self._json(202, {"check_id": "c1", "status": "queued", "poll_after_seconds": 3})
             return
@@ -90,6 +91,7 @@ class FakeLenz(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if "/checks/" in self.path:
+            assert self.headers["X-Lenz-API-Version"] == "2026-10-11"
             findings = []
             for i, item in enumerate(FakeLenz.checks[-1]["items"]):
                 wrong = "1995" in item["statement"]
