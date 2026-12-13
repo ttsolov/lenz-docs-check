@@ -76,14 +76,39 @@ class FakeLenz(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    checks = []
+
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         assert self.headers["Authorization"] == "Bearer lenz_test"
+        if self.path.endswith("/check"):
+            FakeLenz.checks.append(body)
+            self._json(202, {"check_id": "c1", "status": "queued", "poll_after_seconds": 3})
+            return
         FakeLenz.sent.append(body)
         self._json(202, {"review_id": "r1", "status": "queued"})
 
     def do_GET(self):
+        if "/checks/" in self.path:
+            findings = []
+            for i, item in enumerate(FakeLenz.checks[-1]["items"]):
+                wrong = "1995" in item["statement"]
+                findings.append({
+                    "index": i, "verifier": "citation", "status": "completed", "is_issue": wrong,
+                    "statement": item["statement"], "verdict": "Contradicted" if wrong else "Supported",
+                    "confidence": None, "rationale": "The source says 1991." if wrong else "The source says so.",
+                    "citation": {"cited": {"url": item.get("url")}, "source": {"read": "full"},
+                                 "snippet": "first released it in 1991" if wrong else "completed in 1889"},
+                })
+            self._json(200, {"check_id": "c1", "verifier": "citation", "status": "completed",
+                             "credits": {"charged": len(findings)}, "findings": findings})
+            return
         text = FakeLenz.sent[-1]["text"]
+        if "4,000" not in text:
+            self._json(200, {"review_id": "r1", "status": "completed", "credits": {"charged": 1},
+                             "findings": [{"verifier": "fact", "statement": "Python was first released in 1995.",
+                                           "verdict": "Inaccurate", "confidence": "high", "triage": "fix"}]})
+            return
         start = text.index("4,000")
         self._json(
             200,
@@ -219,3 +244,128 @@ def test_rest_format_claims_and_issues():
     assert rows[1].suggestion == "It is not visible."
     assert rows[1].url == "https://lenz.io/workbench/x"
     assert rows[1].rationale == "Too narrow."
+
+
+# ------------------------------------------------------------------ citations
+
+CITED = """# History
+
+Intro paragraph that did not change [1].
+
+Python was first released in 1995 by Guido van Rossum.[^py] The Eiffel Tower
+was completed in 1889 for the World's Fair [1]. Several later studies agree on this [2-3].
+See the [official page][moon] for more about the Moon and its orbit.
+
+[^py]: Python history, https://en.wikipedia.org/wiki/Python_(programming_language).
+[moon]: https://en.wikipedia.org/wiki/Moon "Moon"
+
+## References
+
+1. Eiffel Tower, https://en.wikipedia.org/wiki/Eiffel_Tower
+2. A printed book with no link.
+3. A paper,
+   https://doi.org/10.1038/nature12373
+"""
+
+
+def test_find_sources_reads_footnotes_link_definitions_and_reference_list():
+    sources, skip = lc.find_sources(CITED.splitlines())
+    assert sources["^py"].url == "https://en.wikipedia.org/wiki/Python_(programming_language)"
+    assert sources["moon"].url == "https://en.wikipedia.org/wiki/Moon"
+    assert sources["1"].url == "https://en.wikipedia.org/wiki/Eiffel_Tower"
+    assert sources["2"].url is None and sources["2"].doi is None
+    assert sources["3"].doi == "10.1038/nature12373"  # from a continuation line
+    lines = CITED.splitlines()
+    assert {lines[i] for i in skip} >= {"## References", "2. A printed book with no link."}
+    assert not any(lines[i].startswith("Python") for i in skip)
+
+
+def test_find_citations_pairs_changed_sentences_with_their_sources():
+    cites, skip, no_link = lc.find_citations("h.md", CITED, changed={6})
+    got = [(c.line, c.source.label, c.statement) for c in cites]
+    assert got == [
+        (5, "[^py]", "Python was first released in 1995 by Guido van Rossum."),
+        (5, "[1]", "The Eiffel Tower was completed in 1889 for the World's Fair."),
+        (6, "[3]", "Several later studies agree on this."),
+        (7, "[moon]", "See the official page for more about the Moon and its orbit."),
+    ]
+    assert no_link == ["[2]"]
+    assert cites[0].item() == {
+        "statement": "Python was first released in 1995 by Guido van Rossum.",
+        "url": "https://en.wikipedia.org/wiki/Python_(programming_language)",
+    }
+    assert cites[2].item()["doi"] == "10.1038/nature12373"
+    # the reference list is not sent to the prose review, the cited sentences are
+    text = lc.build_excerpt("h.md", CITED, None, skip).text
+    assert "Eiffel Tower, https" not in text and "[^py]:" not in text
+    assert "Python was first released" in text
+
+
+def test_changed_source_rechecks_every_sentence_that_cites_it():
+    line = CITED.splitlines().index("1. Eiffel Tower, https://en.wikipedia.org/wiki/Eiffel_Tower") + 1
+    cites, _, _ = lc.find_citations("h.md", CITED, changed={line})
+    assert [(c.line, c.source.label) for c in cites] == [(3, "[1]"), (5, "[1]")]
+
+
+def test_no_reference_apparatus_means_no_citations():
+    assert lc.find_citations("p.md", DOC, None) == ([], set(), [])
+
+
+def test_citation_verdicts_triage():
+    rows = lc.citation_rows([
+        (lc.Citation("a.md", 1, "s", lc.Source("[1]", "", [9], url="https://x")), {"verdict": v})
+        for v in ("Supported", "Partly supported", "Contradicted", "Unsupported", "Not checked")
+    ])
+    assert [r.triage for r in rows] == ["ok", "review", "fix", "fix", "not_checked"]
+    assert rows[0].source == "[[1]](https://x)"
+
+
+def test_end_to_end_checks_citations_to_end_of_document_sources(tmp_path, monkeypatch):
+    server = HTTPServer(("127.0.0.1", 0), FakeLenz)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    run(["git", "init", "-q", "-b", "main"], repo)
+    run(["git", "config", "user.email", "t@t"], repo)
+    run(["git", "config", "user.name", "t"], repo)
+    (repo / "h.md").write_text(CITED.replace("in 1995", "in 1991"))
+    run(["git", "add", "."], repo)
+    run(["git", "commit", "-qm", "base"], repo)
+    base = run(["git", "rev-parse", "HEAD"], repo).strip()
+    (repo / "h.md").write_text(CITED)
+    run(["git", "commit", "-qam", "change"], repo)
+
+    summary = tmp_path / "summary.md"
+    monkeypatch.chdir(repo)
+    monkeypatch.setattr(lc, "API", f"http://127.0.0.1:{server.server_port}")
+    monkeypatch.setattr(lc.time, "sleep", lambda s: None)
+    for k, v in {
+        "INPUT_LENZ_API_KEY": "lenz_test",
+        "INPUT_BASE": base,
+        "INPUT_HEAD": "HEAD",
+        "INPUT_FAIL_ON": "fix",
+        "INPUT_MAX_CITATIONS": "3",
+        "GITHUB_STEP_SUMMARY": str(summary),
+    }.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.delenv("GITHUB_EVENT_PATH", raising=False)
+    FakeLenz.checks.clear()
+
+    code = lc.main()
+    server.shutdown()
+
+    check = FakeLenz.checks[-1]
+    assert check["verifier"] == "citation"
+    assert [i.get("url") or i.get("doi") for i in check["items"]] == [
+        "https://en.wikipedia.org/wiki/Python_(programming_language)",
+        "https://en.wikipedia.org/wiki/Eiffel_Tower",
+        "10.1038/nature12373",
+    ]  # capped at max-citations: 3
+    assert "Eiffel Tower, https" not in FakeLenz.sent[-1]["text"]
+    out = summary.read_text()
+    assert "Cites [[^py]](https://en.wikipedia.org/wiki/Python_(programming_language))" in out
+    assert "**Source says:** first released it in 1991" in out
+    assert "`h.md:5`" in out
+    assert "1 more citations not checked (max-citations: 3)" in out
+    assert "cited without a URL or DOI, so not checked: [2]" in out
+    assert code == 1  # the contradicted citation is a fix
