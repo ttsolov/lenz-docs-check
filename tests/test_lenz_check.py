@@ -1,0 +1,163 @@
+import json
+import os
+import subprocess
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+import lenz_check as lc  # noqa: E402
+
+DOC = """# Printers
+
+Intro paragraph that did not change.
+
+The HP 3002dw uses 139A and 139X cartridges in Europe.
+The 139X yields about 4,000 pages.
+
+```bash
+echo "code is skipped"
+```
+
+Last paragraph, unchanged.
+"""
+
+
+def test_added_lines_parses_hunks():
+    diff = "@@ -0,0 +1,3 @@\n+a\n+b\n+c\n@@ -10 +12 @@\n-x\n+y\n@@ -20,2 +22,0 @@\n"
+    assert lc.added_lines(diff) == {1, 2, 3, 12}
+
+
+def test_excerpt_keeps_only_changed_paragraphs_and_maps_lines():
+    ex = lc.build_excerpt("docs/p.md", DOC, changed={6})
+    assert ex.text == (
+        "The HP 3002dw uses 139A and 139X cartridges in Europe.\nThe 139X yields about 4,000 pages."
+    )
+    assert ex.line_at(0) == 5
+    assert ex.line_at(ex.text.index("The 139X")) == 6
+
+
+def test_excerpt_full_scope_skips_code_fences():
+    ex = lc.build_excerpt("p.md", DOC, changed=None)
+    assert "echo" not in ex.text
+    assert "Last paragraph" in ex.text
+    assert ex.line_at(ex.text.index("Last")) == 12
+
+
+def test_render_orders_fix_first_and_escapes_pipes():
+    rows = [
+        lc.Row("a.md", 3, "ok", "True", "high", "Fine claim", "", "", ""),
+        lc.Row("a.md", 9, "fix", "False", "high", "A | B", "Wrong year", "Say 2022", "https://lenz.io/x"),
+        lc.Row("a.md", 5, "review", "Mixed", "low", "Maybe", "Thin evidence", "", ""),
+    ]
+    body = lc.render(rows, files=1, checks=3)
+    assert body.startswith(lc.MARKER)
+    assert "**1 to fix**, 1 to review, 1 ok" in body
+    assert body.index("`a.md:9`") < body.index("`a.md:5`")
+    assert "A \\| B" in body and "**Suggestion:** Say 2022" in body
+    assert "[False (high)](https://lenz.io/x)" in body
+
+
+# ------------------------------------------------------------------ end to end
+
+
+class FakeLenz(BaseHTTPRequestHandler):
+    sent = []
+
+    def log_message(self, *a):
+        pass
+
+    def _json(self, code, obj):
+        data = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        assert self.headers["Authorization"] == "Bearer lenz_test"
+        FakeLenz.sent.append(body)
+        self._json(202, {"review_id": "r1", "status": "queued"})
+
+    def do_GET(self):
+        text = FakeLenz.sent[-1]["text"]
+        start = text.index("4,000")
+        self._json(
+            200,
+            {
+                "status": "completed",
+                "credits_charged": 2,
+                "findings": [
+                    {
+                        "verifier": "fact",
+                        "statement": "The 139X yields about 4,000 pages.",
+                        "verdict": "Mostly False",
+                        "confidence": "high",
+                        "triage": "fix",
+                        "rationale": "HP lists 4,000 pages for 139X.",
+                        "suggestion": {"rewrite": "The 139X yields about 4,000 pages (ISO)."},
+                        "positions": [{"start": start, "end": start + 5, "text": "4,000"}],
+                        "lenz_url": "https://lenz.io/workbench/abc",
+                    },
+                    {
+                        "verifier": "fact",
+                        "statement": "The HP 3002dw uses 139A and 139X cartridges in Europe.",
+                        "verdict": "True",
+                        "confidence": "high",
+                        "triage": "ok",
+                        "positions": [{"start": 0, "end": 10, "text": "The HP"}],
+                    },
+                ],
+            },
+        )
+
+
+def run(cmd, cwd):
+    return subprocess.run(cmd, cwd=cwd, check=True, capture_output=True, text=True).stdout
+
+
+def test_end_to_end(tmp_path, monkeypatch):
+    server = HTTPServer(("127.0.0.1", 0), FakeLenz)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    run(["git", "init", "-q", "-b", "main"], repo)
+    run(["git", "config", "user.email", "t@t"], repo)
+    run(["git", "config", "user.name", "t"], repo)
+    (repo / "docs").mkdir()
+    (repo / "docs" / "p.md").write_text(DOC.replace("about 4,000", "about 3,000"))
+    (repo / "notes.txt").write_text("not markdown")
+    run(["git", "add", "."], repo)
+    run(["git", "commit", "-qm", "base"], repo)
+    base = run(["git", "rev-parse", "HEAD"], repo).strip()
+    (repo / "docs" / "p.md").write_text(DOC)
+    run(["git", "commit", "-qam", "change"], repo)
+
+    summary = tmp_path / "summary.md"
+    monkeypatch.chdir(repo)
+    monkeypatch.setattr(lc, "API", f"http://127.0.0.1:{server.server_port}")
+    monkeypatch.setattr(lc.time, "sleep", lambda s: None)
+    for k, v in {
+        "INPUT_LENZ_API_KEY": "lenz_test",
+        "INPUT_BASE": base,
+        "INPUT_HEAD": "HEAD",
+        "INPUT_FAIL_ON": "fix",
+        "GITHUB_STEP_SUMMARY": str(summary),
+    }.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.delenv("GITHUB_EVENT_PATH", raising=False)
+
+    code = lc.main()
+    server.shutdown()
+
+    sent = FakeLenz.sent[-1]
+    assert "Intro paragraph" not in sent["text"]  # unchanged paragraph not sent
+    assert sent["max_checks"] == 15
+    out = summary.read_text()
+    assert "`docs/p.md:6`" in out  # finding mapped back to the changed line
+    assert "Checks used: 2" in out
+    assert code == 1  # fail-on: fix
