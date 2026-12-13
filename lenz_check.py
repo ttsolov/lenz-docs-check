@@ -420,9 +420,13 @@ def main() -> int:
             continue
         print(f"{path}: sending {len(ex.text)} characters to Lenz…")
         result = review(ex.text, key, max_checks, timeout)
-        print(f"{path}: Lenz review {result.get('review_id')} shape: {describe_shape(result)}")
         checks += int(result.get("credits_charged") or (result.get("credits") or {}).get("charged") or 0)
-        rows += rows_from(result, ex)
+        found = rows_from(result, ex)
+        print(f"{path}: Lenz review {result.get('review_id')}: {len(found)} claims checked.")
+        if not found and result.get("status") == "completed":
+            # Most likely a response format this version does not know; field names help a bug report.
+            print(f"::warning::Lenz returned no claims for {path}. Response shape: {describe_shape(result)}")
+        rows += found
 
     annotate(rows)
     body = render(rows, len(files), checks)
