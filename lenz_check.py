@@ -8,22 +8,42 @@ References list) are paired with their sentence and checked against the
 source itself. Findings come back as a
 single (updated) PR comment and as inline annotations on the changed lines.
 
+Spending is capped per run (`max-credits`), rate limits and outages are
+retried with backoff, and verdicts of paragraphs that did not change since the
+last push are reused from the PR comment instead of being paid for again.
+
 Standard library only, so the action needs no install step.
 """
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
 import json
 import os
+import random
 import re
 import subprocess
 import sys
 import time
 import urllib.error
 import urllib.request
+import uuid
+import zlib
 from dataclasses import dataclass, field
 
 API = os.environ.get("LENZ_API_URL", "https://lenz.io/api/v1")
 MARKER = "<!-- lenz-docs-check -->"
+CACHE_TAG = re.compile(r"<!-- lenz-cache v1 sig=([0-9a-f]{64}) data=([A-Za-z0-9+/=]+) -->")
+# Comments the action may read its cache from, or update: its own (the default
+# token posts as github-actions[bot]) or those of people with write access.
+TRUSTED_AUTHORS = {"github-actions[bot]"}
+TRUSTED_ASSOCIATIONS = {"OWNER", "MEMBER", "COLLABORATOR"}
+GITHUB_COMMENT_LIMIT = 65536
+# Lenz says to retry these after Retry-After: rate limit / review already in
+# flight (429) and providers down or no capacity (503). 500 and 504 are taken
+# as transient too. 402 (out of credits) never succeeds on retry.
+RETRY_STATUS = {429, 500, 503, 504}
 # /check exists only from this API version on. /review keeps the account's
 # default version, whose response format the parser was tested against.
 CHECK_API_VERSION = "2026-10-11"
@@ -108,13 +128,19 @@ def build_excerpt(path: str, content: str, changed: set[int] | None, skip: set[i
     whose citations are checked on their own (see `find_citations`).
     """
     lines = content.splitlines()
-    blocks = paragraphs(lines, skip)
+    return excerpt_of(path, lines, selected_blocks(lines, changed, skip))
+
+
+def selected_blocks(lines: list[str], changed: set[int] | None, skip: set[int] = frozenset()) -> list[list[int]]:
+    """Paragraphs (as 0-based line indexes) that contain a changed line, or all of them."""
+    return [b for b in paragraphs(lines, skip) if changed is None or any(i + 1 in changed for i in b)]
+
+
+def excerpt_of(path: str, lines: list[str], blocks: list[list[int]]) -> Excerpt:
     ex = Excerpt(path=path)
     parts: list[str] = []
     offset = 0
     for block in blocks:
-        if changed is not None and not any(i + 1 in changed for i in block):
-            continue
         if parts:
             parts.append("\n\n")
             offset += 2
@@ -382,7 +408,39 @@ def find_citations(path: str, content: str, changed: set[int] | None) -> tuple[l
 # --------------------------------------------------------------------------- Lenz
 
 
+class LenzError(Exception):
+    """A Lenz call that did not succeed, after any retries."""
+
+    def __init__(self, message: str, status: int | None = None, code: str = "", body: dict | None = None):
+        super().__init__(message)
+        self.status, self.code, self.body = status, code, body or {}
+
+    @property
+    def out_of_credits(self) -> bool:
+        return self.status == 402 or self.code in ("no_credits", "insufficient_credits")
+
+    @property
+    def fatal(self) -> bool:
+        """No later call in this run can succeed either."""
+        return self.out_of_credits or self.status in (401, 403)
+
+
+def _retry_after(e: urllib.error.HTTPError, body: dict, attempt: int) -> float:
+    for value in (e.headers.get("Retry-After") if e.headers else None, body.get("retry_after")):
+        try:
+            if value is not None:
+                return min(float(value), 120.0)
+        except (TypeError, ValueError):
+            pass
+    return min(2.0 * 2**attempt, 60.0) + random.uniform(0, 1)
+
+
 def lenz(method: str, path: str, key: str, body: dict | None = None, version: str | None = None) -> dict:
+    """Call the Lenz API, retrying rate limits and outages with backoff.
+
+    A POST carries one Idempotency-Key for all its attempts, so a retry after a
+    dropped connection cannot start (and bill) the same review twice.
+    """
     headers = {
         "Authorization": f"Bearer {key}",
         "Content-Type": "application/json",
@@ -390,18 +448,37 @@ def lenz(method: str, path: str, key: str, body: dict | None = None, version: st
     }
     if version:
         headers["X-Lenz-API-Version"] = version
-    req = urllib.request.Request(
-        API + path,
-        method=method,
-        data=json.dumps(body).encode() if body is not None else None,
-        headers=headers,
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=60) as resp:
-            return json.loads(resp.read() or b"{}")
-    except urllib.error.HTTPError as e:
-        detail = e.read().decode(errors="replace")[:500]
-        raise SystemExit(f"Lenz API {method} {path} failed: HTTP {e.code} {detail}") from None
+    if method == "POST":
+        headers["Idempotency-Key"] = uuid.uuid4().hex
+    data = json.dumps(body).encode() if body is not None else None
+    retries = int(os.environ.get("LENZ_RETRIES", "4"))
+    for attempt in range(retries + 1):
+        req = urllib.request.Request(API + path, method=method, data=data, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                return json.loads(resp.read() or b"{}")
+        except urllib.error.HTTPError as e:
+            raw = e.read().decode(errors="replace")
+            try:
+                err = json.loads(raw) if raw else {}
+            except ValueError:
+                err = {}
+            err = err if isinstance(err, dict) else {}
+            if e.code in RETRY_STATUS and attempt < retries:
+                wait = _retry_after(e, err, attempt)
+                print(f"Lenz API {method} {path}: HTTP {e.code}, retrying in {wait:.0f}s ({attempt + 1}/{retries})…")
+                time.sleep(wait)
+                continue
+            detail = str(err.get("detail") or raw[:300] or e.reason)
+            raise LenzError(f"Lenz API {method} {path} failed: HTTP {e.code} {detail}", e.code, str(err.get("code") or ""), err) from None
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+            if attempt < retries:
+                wait = min(2.0 * 2**attempt, 60.0)
+                print(f"Lenz API {method} {path}: {e}, retrying in {wait:.0f}s ({attempt + 1}/{retries})…")
+                time.sleep(wait)
+                continue
+            raise LenzError(f"Lenz API {method} {path} failed: {e}") from None
+    raise AssertionError("unreachable")
 
 
 def _wait(job: dict, kind: str, poll_path: str, key: str, timeout: int, version: str | None = None) -> dict:
@@ -410,24 +487,30 @@ def _wait(job: dict, kind: str, poll_path: str, key: str, timeout: int, version:
     if job.get("status") in ("completed", "failed", "cancelled"):
         return job
     if not job_id:
-        raise SystemExit(f"Lenz API returned no {kind}_id; keys: {sorted(job)}")
+        raise LenzError(f"Lenz API returned no {kind}_id; keys: {sorted(job)}")
     deadline = time.time() + timeout
     wait = int(job.get("poll_after_seconds") or 5)
     while time.time() < deadline:
         time.sleep(max(3, wait))
         res = lenz("GET", f"{poll_path}/{job_id}", key, version=version)
         if res.get("status") in ("failed", "cancelled"):
-            reason = res.get("failure") or res.get("error") or res.get("message") or "no reason given"
+            failure = res.get("failure") if isinstance(res.get("failure"), dict) else {}
+            if failure.get("code") == "insufficient_credits":
+                raise LenzError(f"Lenz {kind} {job_id} failed: not enough credits", 402, "insufficient_credits", failure)
+            reason = failure.get("detail") or failure.get("code") or res.get("error") or res.get("message") or "no reason given"
             print(f"::warning::Lenz {kind} {job_id} {res['status']}: {reason}")
             return res
         if res.get("status") == "completed":
             return res
         wait = int(res.get("poll_after_seconds") or 5)
-    raise SystemExit(f"Lenz {kind} {job_id} did not finish in {timeout}s")
+    raise LenzError(f"Lenz {kind} {job_id} did not finish in {timeout}s", code="timeout")
 
 
-def review(text: str, key: str, max_checks: int, timeout: int) -> dict:
-    job = lenz("POST", "/review", key, {"text": text, "max_checks": max_checks, "suggest_edits": True})
+def review(text: str, key: str, max_checks: int, timeout: int, sources: list[dict] | None = None) -> dict:
+    body: dict = {"text": text, "max_checks": max_checks, "suggest_edits": True}
+    if sources:
+        body["supplied_sources"] = sources
+    job = lenz("POST", "/review", key, body)
     return _wait(job, "review", "/reviews", key, timeout)
 
 
@@ -444,7 +527,8 @@ def check_citations(cites: list[Citation], key: str, timeout: int) -> tuple[list
         body = {"verifier": "citation", "items": [c.item() for c in batch]}
         job = lenz("POST", "/check", key, body, version=CHECK_API_VERSION)
         res = _wait(job, "check", "/checks", key, timeout, version=CHECK_API_VERSION)
-        charged += credits_of(res)
+        reported = credits_of(res)
+        charged += len(batch) if reported is None else reported
         findings = [f for f in res.get("findings") or [] if isinstance(f, dict)]
         by_index = {f.get("index"): f for f in findings if isinstance(f.get("index"), int)}
         for i, c in enumerate(batch):
@@ -455,9 +539,119 @@ def check_citations(cites: list[Citation], key: str, timeout: int) -> tuple[list
     return pairs, charged
 
 
-def credits_of(result: dict) -> int:
+def credits_of(result: dict) -> int | None:
+    """Credits Lenz says a call charged, or None when the response does not say."""
     credits = result.get("credits")
-    return int(result.get("credits_charged") or (credits.get("charged") if isinstance(credits, dict) else 0) or 0)
+    value = result.get("credits_charged")
+    if value is None and isinstance(credits, dict):
+        value = credits.get("charged")
+    try:
+        return None if value is None else int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def out_of_credits_message(e: LenzError) -> str:
+    left = e.body.get("credits_remaining")
+    cost = e.body.get("cost")
+    parts = ["**The Lenz account is out of credits**, so the rest was not checked."]
+    if left is not None:
+        parts.append(f"Credits left: {left}" + (f", this call needed {cost}." if cost is not None else "."))
+    url = e.body.get("upgrade_url")
+    parts.append(f"[Add credits]({url})." if isinstance(url, str) and url.startswith("https://") else "Add credits at [lenz.io](https://lenz.io).")
+    return " ".join(parts)
+
+
+# --------------------------------------------------------------------------- supplied sources
+
+
+def load_supplied_sources(patterns: list[str], ref: str) -> tuple[list[dict], list[str]]:
+    """Files matching `patterns`, read at `ref`, as Lenz `supplied_sources`.
+
+    Read from the PR base, not its head, so a pull request cannot vouch for
+    its own claims by adding a source that agrees with them. Lenz takes up to
+    50 sources and 500,000 characters in all.
+    """
+    if not patterns:
+        return [], []
+    try:
+        names = git("ls-tree", "-r", "--name-only", ref).splitlines()
+    except subprocess.CalledProcessError:
+        return [], [f"Supplied sources not read: `{ref}` is not in the checkout (use `fetch-depth: 0`)."]
+    sources: list[dict] = []
+    notes: list[str] = []
+    total = 0
+    for name in names:
+        if not any(glob_match(name, p) for p in patterns):
+            continue
+        if len(sources) == 50:
+            notes.append("Only the first 50 supplied sources were sent (Lenz's limit).")
+            break
+        try:
+            text = git("show", f"{ref}:{name}")
+        except (subprocess.CalledProcessError, UnicodeDecodeError):
+            continue
+        if not text.strip():
+            continue
+        if total + len(text) > 500_000:
+            notes.append(f"Supplied sources were cut at 500,000 characters (Lenz's limit); `{name}` and later files left out.")
+            break
+        total += len(text)
+        sources.append({"text": text, "title": name})
+    if not sources and not notes:
+        notes.append(f"No supplied sources match `{', '.join(patterns)}` on the PR base.")
+    return sources, notes
+
+
+# --------------------------------------------------------------------------- cache
+#
+# Verdicts are kept per paragraph (and per citation) in the PR comment itself,
+# as signed, compressed JSON in an HTML comment. A push that leaves a paragraph
+# as it was reuses its verdicts instead of paying Lenz again. The signature is
+# an HMAC keyed with the Lenz API key, so nobody without the secret can plant
+# "all fine" verdicts in a comment. Only the entries still in use are written
+# back, so the cache never outgrows the PR.
+
+
+def cache_key(kind: str, text: str, salt: str) -> str:
+    return hashlib.sha256(f"{kind}\0{salt}\0{' '.join(text.split())}".encode()).hexdigest()[:24]
+
+
+def _sign(secret: str, data: str) -> str:
+    return hmac.new(secret.encode(), data.encode(), hashlib.sha256).hexdigest()
+
+
+def encode_cache(entries: dict, secret: str) -> str:
+    data = base64.b64encode(zlib.compress(json.dumps({"v": 1, "e": entries}, separators=(",", ":")).encode(), 9)).decode()
+    return f"<!-- lenz-cache v1 sig={_sign(secret, data)} data={data} -->"
+
+
+def decode_cache(body: str, secret: str) -> dict:
+    m = CACHE_TAG.search(body or "")
+    if not m or not hmac.compare_digest(m.group(1), _sign(secret, m.group(2))):
+        return {}
+    try:
+        doc = json.loads(zlib.decompress(base64.b64decode(m.group(2))))
+    except (ValueError, zlib.error):
+        return {}
+    entries = doc.get("e") if isinstance(doc, dict) and doc.get("v") == 1 else None
+    return entries if isinstance(entries, dict) else {}
+
+
+def row_to_cache(r: "Row", first_line: int) -> dict:
+    d = {"t": r.triage, "v": r.verdict, "c": r.confidence, "s": r.statement[:300], "r": r.rationale[:400],
+         "g": r.suggestion[:300], "u": r.url, "o": r.source}
+    d = {k: v for k, v in d.items() if v}
+    if r.line is not None:
+        d["d"] = r.line - first_line
+    return d
+
+
+def row_from_cache(path: str, d: dict, first_line: int) -> "Row":
+    return Row(path=path, line=first_line + d["d"] if isinstance(d.get("d"), int) else None,
+               triage=d.get("t", "review"), verdict=d.get("v", ""), confidence=d.get("c", ""),
+               statement=d.get("s", ""), rationale=d.get("r", ""), suggestion=d.get("g", ""),
+               url=d.get("u", ""), source=d.get("o", ""), cached=True)
 
 
 # --------------------------------------------------------------------------- report
@@ -475,6 +669,7 @@ class Row:
     suggestion: str
     url: str
     source: str = ""  # Markdown link to the cited source, for citation checks
+    cached: bool = False  # reused from an earlier run on this PR, not charged again
 
 
 def triage_of(f: dict) -> str:
@@ -604,17 +799,21 @@ def _cell(s: str, limit: int = 300) -> str:
     return s if len(s) <= limit else s[: limit - 1] + "…"
 
 
-def render(rows: list[Row], files: int, checks: int, notes: list[str] | None = None) -> str:
+def render(rows: list[Row], files: int, checks: int, notes: list[str] | None = None,
+           alerts: list[str] | None = None) -> str:
     rows = sorted(rows, key=lambda r: (TRIAGE_ORDER.get(r.triage, 9), r.path, r.line or 0))
     count = {t: sum(r.triage == t for r in rows) for t in TRIAGE_ORDER}
-    out = [
-        MARKER,
-        "### Lenz fact check",
-        "",
+    reused = sum(r.cached for r in rows)
+    out = [MARKER, "### Lenz fact check", ""]
+    for alert in alerts or []:
+        out += ["> [!WARNING]", f"> {alert}", ""]
+    out += [
         f"{len(rows)} findings in the changed paragraphs of {files} file(s): "
         f"**{count['fix']} to fix**, {count['review']} to review, {count['ok']} ok"
         + (f", {count['not_checked']} not checked" if count["not_checked"] else "")
-        + f". Checks used: {checks}.",
+        + f". Checks used: {checks}"
+        + (f" ({reused} findings reused from earlier runs on this PR, not charged again)" if reused else "")
+        + ".",
         "",
     ]
     cited = sum(bool(r.source) for r in rows)
@@ -690,18 +889,34 @@ def gh(method: str, url: str, token: str, body: dict | None = None):
         return json.loads(resp.read() or b"null")
 
 
-def upsert_comment(body: str, token: str, repo: str, pr: int) -> None:
+def _trusted(c: dict) -> bool:
+    login = (c.get("user") or {}).get("login", "")
+    return login in TRUSTED_AUTHORS or c.get("author_association") in TRUSTED_ASSOCIATIONS
+
+
+def find_comment(token: str, repo: str, pr: int) -> dict | None:
+    """This action's comment on the PR. Comments by anyone without write
+    access are ignored, so a PR author cannot pose as the action."""
     api = os.environ.get("GITHUB_API_URL", "https://api.github.com")
-    base = f"{api}/repos/{repo}/issues"
+    found = None
     for page in range(1, 11):
-        comments = gh("GET", f"{base}/{pr}/comments?per_page=100&page={page}", token) or []
+        comments = gh("GET", f"{api}/repos/{repo}/issues/{pr}/comments?per_page=100&page={page}", token) or []
         for c in comments:
-            if MARKER in (c.get("body") or ""):
-                gh("PATCH", f"{base}/comments/{c['id']}", token, {"body": body})
-                return
+            if MARKER in (c.get("body") or "") and _trusted(c):
+                if (c.get("user") or {}).get("login") in TRUSTED_AUTHORS:
+                    return c
+                found = found or c
         if len(comments) < 100:
             break
-    gh("POST", f"{base}/{pr}/comments", token, {"body": body})
+    return found
+
+
+def upsert_comment(body: str, token: str, repo: str, pr: int, existing: dict | None = None) -> None:
+    api = os.environ.get("GITHUB_API_URL", "https://api.github.com")
+    if existing:
+        gh("PATCH", f"{api}/repos/{repo}/issues/comments/{existing['id']}", token, {"body": body})
+    else:
+        gh("POST", f"{api}/repos/{repo}/issues/{pr}/comments", token, {"body": body})
 
 
 # --------------------------------------------------------------------------- main
@@ -711,17 +926,36 @@ def env(name: str, default: str = "") -> str:
     return os.environ.get(f"INPUT_{name}", default).strip() or default
 
 
+def split_list(value: str) -> list[str]:
+    return [p.strip() for p in value.replace("\n", ",").split(",") if p.strip()]
+
+
+def _block_for(row: Row, fresh: list[tuple[list[int], str]], lines: list[str]) -> tuple[list[int], str]:
+    """The paragraph a new finding belongs to, so it is cached with it."""
+    if row.line is not None:
+        for b, h in fresh:
+            if row.line - 1 in b:
+                return b, h
+    probe = " ".join(row.statement.split())[:60]
+    for b, h in fresh:
+        if probe and probe in " ".join(" ".join(lines[i] for i in b).split()):
+            return b, h
+    return fresh[0]
+
+
 def main() -> int:
     key = env("LENZ_API_KEY")
     if not key:
         print("::error::lenz-api-key is empty. Add a LENZ_API_KEY secret (lenz.io/api-credentials).")
         return 1
-    patterns = env("FILES", "**/*.md,*.md").replace("\n", ",").split(",")
-    patterns = [p.strip() for p in patterns if p.strip()]
+    patterns = split_list(env("FILES", "**/*.md,*.md"))
     scope = env("SCOPE", "changed")
     max_checks = int(env("MAX_CHECKS", "15"))
     max_files = int(env("MAX_FILES", "10"))
     max_citations = int(env("MAX_CITATIONS", "10"))
+    max_credits = int(env("MAX_CREDITS", "100"))
+    use_cache = env("CACHE", "true") == "true"
+    source_patterns = split_list(env("SUPPLIED_SOURCES", ""))
     fail_on = env("FAIL_ON", "none")
     timeout = int(env("TIMEOUT", "600"))
 
@@ -738,11 +972,56 @@ def main() -> int:
         print(f"::warning::{len(files)} files changed; checking the first {max_files} (max-files).")
         files = files[:max_files]
 
+    token = env("GITHUB_TOKEN")
+    repo = os.environ.get("GITHUB_REPOSITORY", "")
+    existing = None
+    if pr and token and repo:
+        try:
+            existing = find_comment(token, repo, pr["number"])
+        except (urllib.error.URLError, ValueError) as e:
+            print(f"::warning::Could not read the PR comments ({e}); no cache this run.")
+    old_cache = decode_cache(existing.get("body", ""), key) if use_cache and existing else {}
+    new_cache: dict[str, list[dict]] = {}
+
     rows: list[Row] = []
     notes: list[str] = []
+    alerts: list[str] = []
+    sources, source_notes = load_supplied_sources(source_patterns, base)
+    notes += source_notes
+    if sources:
+        print(f"Sending {len(sources)} supplied source(s) with each review.")
+    # Verdicts depend on the sources Lenz was given, so a change to them is a cache miss.
+    salt = hashlib.sha256(json.dumps(sources, sort_keys=True).encode()).hexdigest()[:16] if sources else ""
     checks = 0
+    incomplete = False  # an API error left something unchecked
+    stopped = ""  # why no more calls are made this run
+    not_reached: list[str] = []
+
+    def room() -> int | None:
+        return None if max_credits <= 0 else max_credits - checks
+
+    def failed(e: LenzError, path: str) -> None:
+        nonlocal incomplete, stopped
+        incomplete = True
+        print(f"::warning::{path}: {e}")
+        if e.out_of_credits:
+            stopped = "the Lenz account is out of credits"
+            alerts.append(out_of_credits_message(e))
+        elif e.fatal:
+            stopped = f"Lenz refused the API key (HTTP {e.status})"
+            alerts.append(f"**Lenz refused the API key (HTTP {e.status}).** Check the `LENZ_API_KEY` secret.")
+        else:
+            if e.status == 429 and not any("rate limit" in a for a in alerts):
+                alerts.append("Lenz kept answering *429 Too Many Requests* (rate limit, or too many reviews "
+                              "running on the account) after several retries with backoff. Re-run the job later.")
+            notes.append(f"`{path}`: could not be checked ({_cell(str(e), 160)}).")
+
     for path in files:
+        if stopped:
+            not_reached.append(path)
+            continue
         content = git("show", f"{head}:{path}")
+        lines = content.splitlines()
         changed = None if scope == "full" else added_lines(git("diff", "-U0", f"{base}...{head}", "--", path))
         cites: list[Citation] = []
         skip: set[int] = set()
@@ -754,40 +1033,104 @@ def main() -> int:
                 print(f"::warning::{path}: {len(cites)} citations to check; checking the first {max_citations} (max-citations).")
                 notes.append(f"`{path}`: {len(cites) - max_citations} more citations not checked (max-citations: {max_citations}).")
                 cites = cites[:max_citations]
-        ex = build_excerpt(path, content, changed, skip)
+
+        fresh: list[tuple[list[int], str]] = []
+        reused = 0
+        for b in selected_blocks(lines, changed, skip):
+            h = cache_key("p", "\n".join(lines[i] for i in b), salt)
+            if h in old_cache:
+                new_cache[h] = old_cache[h]
+                rows += [row_from_cache(path, d, b[0] + 1) for d in old_cache[h]]
+                reused += 1
+            else:
+                fresh.append((b, h))
+        fresh_cites: list[tuple[Citation, str]] = []
+        for c in cites:
+            h = cache_key("c", f"{c.statement}\0{c.source.url or c.source.doi}", "")
+            if h in old_cache:
+                new_cache[h] = old_cache[h]
+                rows += [row_from_cache(path, d, c.line) for d in old_cache[h]]
+                reused += 1
+            else:
+                fresh_cites.append((c, h))
+        if reused:
+            print(f"{path}: {reused} paragraph(s) or citation(s) unchanged since the last run, verdicts reused.")
+
+        ex = excerpt_of(path, lines, [b for b, _ in fresh])
         if len(ex.text) >= 40:
-            print(f"{path}: sending {len(ex.text)} characters to Lenz…")
-            result = review(ex.text, key, max_checks, timeout)
-            checks += credits_of(result)
+            left = room()
+            if left is not None and left <= 0:
+                stopped = f"max-credits ({max_credits}) reached"
+                not_reached.append(path)
+                continue
+            cap = max_checks if left is None else min(max_checks, left)
+            print(f"{path}: sending {len(ex.text)} characters to Lenz (max {cap} checks)…")
+            try:
+                result = review(ex.text, key, cap, timeout, sources)
+            except LenzError as e:
+                failed(e, path)
+                continue
             found = rows_from(result, ex)
+            reported = credits_of(result)
+            checks += len(found) if reported is None else reported
             print(f"{path}: Lenz review {result.get('review_id')}: {len(found)} claims checked.")
-            if not found and result.get("status") == "completed":
-                # Most likely a response format this version does not know; field names help a bug report.
-                print(f"::warning::Lenz returned no claims for {path}. Response shape: {describe_shape(result)}")
+            if result.get("status") == "completed":
+                if not found:
+                    # Most likely a response format this version does not know; field names help a bug report.
+                    print(f"::warning::Lenz returned no claims for {path}. Response shape: {describe_shape(result)}")
+                for _, h in fresh:
+                    new_cache[h] = []
+                for r in found:
+                    b, h = _block_for(r, fresh, lines)
+                    new_cache[h].append(row_to_cache(r, b[0] + 1))
+            else:
+                incomplete = True
+                notes.append(f"`{path}`: the Lenz review ended as `{result.get('status')}`; not every claim was checked.")
             rows += found
-        elif not cites:
+        elif not fresh_cites and not reused:
             print(f"{path}: nothing checkable changed, skipped.")
             continue
-        if cites:
-            print(f"{path}: checking {len(cites)} citation(s) to sources at the end of the document…")
+
+        if fresh_cites:
+            left = room()
+            if left is not None and len(fresh_cites) > left:
+                dropped = len(fresh_cites) - max(left, 0)
+                notes.append(f"`{path}`: {dropped} citation(s) not checked (max-credits: {max_credits}).")
+                fresh_cites = fresh_cites[: max(left, 0)]
+            if not fresh_cites:
+                continue
+            print(f"{path}: checking {len(fresh_cites)} citation(s) to sources at the end of the document…")
             try:
-                pairs, charged = check_citations(cites, key, timeout)
-            except SystemExit as e:  # the prose review already ran: report it rather than lose it
-                print(f"::warning::{path}: citation check failed: {e}")
-                notes.append(f"`{path}`: citations could not be checked ({_cell(str(e), 160)}).")
+                pairs, charged = check_citations([c for c, _ in fresh_cites], key, timeout)
+            except LenzError as e:  # the prose review already ran: report it rather than lose it
+                failed(e, path)
                 continue
             checks += charged
-            rows += citation_rows(pairs)
+            new_rows = citation_rows(pairs)
+            rows += new_rows
+            for (c, h), r in zip(fresh_cites, new_rows):
+                if r.triage != "not_checked":  # an unreadable page may read fine next time
+                    new_cache[h] = [row_to_cache(r, c.line)]
+
+    if not_reached:
+        notes.append(f"Not checked because {stopped}: {', '.join(f'`{p}`' for p in not_reached)}.")
+        print(f"::warning::Not checked because {stopped}: {', '.join(not_reached)}")
 
     annotate(rows)
-    body = render(rows, len(files), checks, notes)
+    body = render(rows, len(files), checks, notes, alerts)
     if os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as fh:
             fh.write(body + "\n")
-    token = env("GITHUB_TOKEN")
-    if pr and token and env("COMMENT", "true") == "true":
+    if pr and token and repo and env("COMMENT", "true") == "true":
+        comment = body
+        if use_cache and new_cache:
+            tagged = body + "\n" + encode_cache(new_cache, key)
+            if len(tagged) < GITHUB_COMMENT_LIMIT - 1000:
+                comment = tagged
+            else:
+                print("::warning::The verdict cache does not fit in the PR comment; the next run checks everything again.")
         try:
-            upsert_comment(body, token, os.environ["GITHUB_REPOSITORY"], pr["number"])
+            upsert_comment(comment, token, repo, pr["number"], existing)
         except urllib.error.HTTPError as e:
             print(f"::warning::Could not comment on the PR (HTTP {e.code}). Grant `pull-requests: write`.")
 
@@ -795,9 +1138,13 @@ def main() -> int:
     reviews = sum(r.triage == "review" for r in rows)
     if os.environ.get("GITHUB_OUTPUT"):
         with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
-            fh.write(f"fix={fixes}\nreview={reviews}\nok={len(rows) - fixes - reviews}\nchecks={checks}\n")
+            fh.write(f"fix={fixes}\nreview={reviews}\nok={len(rows) - fixes - reviews}\nchecks={checks}\n"
+                     f"cached={sum(r.cached for r in rows)}\n")
     if (fail_on == "fix" and fixes) or (fail_on == "review" and fixes + reviews):
         print(f"::error::Lenz found {fixes} to fix and {reviews} to review (fail-on: {fail_on}).")
+        return 1
+    if incomplete and fail_on != "none":
+        print(f"::error::Lenz could not check everything (fail-on: {fail_on}), so this run cannot pass the gate.")
         return 1
     return 0
 

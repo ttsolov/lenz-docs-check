@@ -27,8 +27,17 @@ inputs:
   max-citations:
     description: Most citations to end-of-document sources (footnotes, reference links, a numbered References list) checked per file, one check each. 0 turns it off.
     default: "10"
+  max-credits:
+    description: Most Lenz credits one run may spend, across all files. 0 means no cap. Reviews are capped to what is left, and no new call starts once it is spent.
+    default: "100"
+  cache:
+    description: Reuse the verdicts of paragraphs and citations unchanged since the last run on this PR, kept signed in the PR comment.
+    default: "true"
+  supplied-sources:
+    description: Comma-separated glob patterns of files in your repository (specs, price lists, release notes) sent to Lenz as sources to check against. Read from the PR base, not the PR itself.
+    default: ""
   fail-on:
-    description: "`none` (report only), `fix` (fail on findings to fix) or `review` (fail on fix or review)."
+    description: "`none` (report only), `fix` (fail on findings to fix) or `review` (fail on fix or review). With `fix` or `review`, a run that could not check everything (out of credits, rate limited) fails too."
     default: none
   comment:
     description: Post or update one PR comment with the findings.
@@ -50,6 +59,9 @@ outputs:
   checks:
     description: Lenz checks (credits) charged for this run.
     value: ${{ steps.check.outputs.checks }}
+  cached:
+    description: Findings reused from earlier runs on this PR, not charged again.
+    value: ${{ steps.check.outputs.cached }}
 
 runs:
   using: composite
@@ -65,6 +77,9 @@ runs:
         INPUT_MAX_CHECKS: ${{ inputs.max-checks }}
         INPUT_MAX_FILES: ${{ inputs.max-files }}
         INPUT_MAX_CITATIONS: ${{ inputs.max-citations }}
+        INPUT_MAX_CREDITS: ${{ inputs.max-credits }}
+        INPUT_CACHE: ${{ inputs.cache }}
+        INPUT_SUPPLIED_SOURCES: ${{ inputs.supplied-sources }}
         INPUT_FAIL_ON: ${{ inputs.fail-on }}
         INPUT_COMMENT: ${{ inputs.comment }}
         INPUT_TIMEOUT: ${{ inputs.timeout }}

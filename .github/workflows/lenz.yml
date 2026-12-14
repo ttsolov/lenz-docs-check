@@ -25,4 +25,6 @@ jobs:
           max-checks: 5
           max-citations: 5
           max-files: 2
+          max-credits: 20
+          supplied-sources: "examples/sources/*.md"
           fail-on: none

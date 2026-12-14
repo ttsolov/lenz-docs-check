@@ -4,6 +4,21 @@ All notable changes to this action. Versions follow [semantic versioning](https:
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-14
+
+### Added
+- `max-credits` (default 100): a cap on the Lenz credits one run may spend across all files. Each review is capped at what is left, no new call starts once it is spent, and the comment lists what was not checked.
+- Verdict cache (`cache`, default on): verdicts are kept per paragraph and per citation in the PR comment, signed with an HMAC of the Lenz API key. Paragraphs unchanged since the last run reuse their verdicts and are not sent again. New output `cached`.
+- `supplied-sources`: glob patterns of repository files sent to Lenz as `supplied_sources` with each review (up to 50 files, 500,000 characters). They are read from the PR base, so a PR cannot vouch for its own claims.
+- Rate limits and outages (HTTP 429, 500, 503, 504, dropped connections) are retried up to 4 times, honouring `Retry-After`, with one `Idempotency-Key` per call so a retry cannot start the same review twice.
+- An empty Lenz balance (HTTP 402, or a review that failed with `insufficient_credits`) stops the run and says so at the top of the PR comment, with Lenz's link to add credits. A rejected API key does the same.
+- A worked demo: `examples/sources/` holds facts about this action, which the self-check sends as supplied sources.
+
+### Changed
+- One failing file no longer aborts the run: the error is noted in the comment and the other files are still checked. With `fail-on: fix` or `review`, a run that could not check everything fails.
+- The action only reads and updates PR comments written by itself or by people with write access, so a comment that copies its marker cannot hijack it.
+
+
 ## [1.1.0] - 2026-12-13
 
 ### Added
@@ -36,7 +51,8 @@ Broken: `action.yml` does not parse. Do not use.
 
 - First version: checks changed Markdown paragraphs, skips code blocks, maps findings to lines, one updatable PR comment, optional `fail-on`.
 
-[Unreleased]: https://github.com/ttsolov/lenz-docs-check/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/ttsolov/lenz-docs-check/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/ttsolov/lenz-docs-check/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/ttsolov/lenz-docs-check/compare/v1.0.1...v1.1.0
 [1.0.1]: https://github.com/ttsolov/lenz-docs-check/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/ttsolov/lenz-docs-check/releases/tag/v1.0.0
