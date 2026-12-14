@@ -273,6 +273,7 @@ def test_supplied_sources_are_read_from_the_pr_base(server, tmp_path, monkeypatc
     lc.main()
     sent = Fake.reviews[-1][0]["supplied_sources"]
     assert sent == [{"text": "The widget supports 50 users.\n", "title": "refs/spec.txt"}]
+    assert {k.lower(): v for k, v in Fake.reviews[-1][1].items()}.get("x-lenz-api-version") == lc.CHECK_API_VERSION
 
 
 def test_no_supplied_sources_by_default(server, tmp_path, monkeypatch):
@@ -280,6 +281,7 @@ def test_no_supplied_sources_by_default(server, tmp_path, monkeypatch):
     start(monkeypatch, tmp_path, repo, base)
     lc.main()
     assert "supplied_sources" not in Fake.reviews[-1][0]
+    assert "x-lenz-api-version" not in {k.lower() for k in Fake.reviews[-1][1]}
 
 
 def test_supplied_sources_respect_lenz_limits(tmp_path, monkeypatch):

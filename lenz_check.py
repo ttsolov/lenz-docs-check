@@ -508,10 +508,13 @@ def _wait(job: dict, kind: str, poll_path: str, key: str, timeout: int, version:
 
 def review(text: str, key: str, max_checks: int, timeout: int, sources: list[dict] | None = None) -> dict:
     body: dict = {"text": text, "max_checks": max_checks, "suggest_edits": True}
+    # supplied_sources exists only from API version 2026-10-11 on; without
+    # sources keep the account's default version the parser was tested on.
+    version = CHECK_API_VERSION if sources else None
     if sources:
         body["supplied_sources"] = sources
-    job = lenz("POST", "/review", key, body)
-    return _wait(job, "review", "/reviews", key, timeout)
+    job = lenz("POST", "/review", key, body, version=version)
+    return _wait(job, "review", "/reviews", key, timeout, version=version)
 
 
 def check_citations(cites: list[Citation], key: str, timeout: int) -> tuple[list[tuple[Citation, dict]], int]:

@@ -4,6 +4,11 @@ All notable changes to this action. Versions follow [semantic versioning](https:
 
 ## [Unreleased]
 
+## [1.2.1] - 2026-12-14
+
+### Fixed
+- `supplied-sources` no longer makes every review fail with HTTP 422: reviews that carry supplied sources now send the `X-Lenz-API-Version: 2026-10-11` header that Lenz requires for them. Reviews without supplied sources are unchanged.
+
 ## [1.2.0] - 2026-12-14
 
 ### Added
@@ -51,7 +56,8 @@ Broken: `action.yml` does not parse. Do not use.
 
 - First version: checks changed Markdown paragraphs, skips code blocks, maps findings to lines, one updatable PR comment, optional `fail-on`.
 
-[Unreleased]: https://github.com/ttsolov/lenz-docs-check/compare/v1.2.0...HEAD
+[Unreleased]: https://github.com/ttsolov/lenz-docs-check/compare/v1.2.1...HEAD
+[1.2.1]: https://github.com/ttsolov/lenz-docs-check/compare/v1.2.0...v1.2.1
 [1.2.0]: https://github.com/ttsolov/lenz-docs-check/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/ttsolov/lenz-docs-check/compare/v1.0.1...v1.1.0
 [1.0.1]: https://github.com/ttsolov/lenz-docs-check/compare/v1.0.0...v1.0.1
