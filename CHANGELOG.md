@@ -4,6 +4,8 @@ All notable changes to this action. Versions follow [semantic versioning](https:
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-13
+
 ### Added
 - Citations to sources listed at the end of a document (footnotes, reference-style links, numbered References / Sources / Bibliography lists) are paired with the sentence that cites them and checked by Lenz's citation verifier (`POST /check`). A changed source definition re-checks every sentence that cites it. New input `max-citations` (default 10 per file, `0` turns it off).
 - The comment shows the cited source, the passage the source actually says, and why a citation could not be checked.
@@ -34,6 +36,7 @@ Broken: `action.yml` does not parse. Do not use.
 
 - First version: checks changed Markdown paragraphs, skips code blocks, maps findings to lines, one updatable PR comment, optional `fail-on`.
 
-[Unreleased]: https://github.com/ttsolov/lenz-docs-check/compare/v1.0.1...HEAD
+[Unreleased]: https://github.com/ttsolov/lenz-docs-check/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/ttsolov/lenz-docs-check/compare/v1.0.1...v1.1.0
 [1.0.1]: https://github.com/ttsolov/lenz-docs-check/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/ttsolov/lenz-docs-check/releases/tag/v1.0.0
