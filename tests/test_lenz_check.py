@@ -86,6 +86,7 @@ class FakeLenz(BaseHTTPRequestHandler):
             FakeLenz.checks.append(body)
             self._json(202, {"check_id": "c1", "status": "queued", "poll_after_seconds": 3})
             return
+        assert self.headers["X-Lenz-API-Version"] == "2026-10-11"
         FakeLenz.sent.append(body)
         self._json(202, {"review_id": "r1", "status": "queued"})
 
@@ -105,6 +106,7 @@ class FakeLenz(BaseHTTPRequestHandler):
             self._json(200, {"check_id": "c1", "verifier": "citation", "status": "completed",
                              "credits": {"charged": len(findings)}, "findings": findings})
             return
+        assert self.headers["X-Lenz-API-Version"] == "2026-10-11"
         text = FakeLenz.sent[-1]["text"]
         if "4,000" not in text:
             self._json(200, {"review_id": "r1", "status": "completed", "credits": {"charged": 1},
@@ -376,3 +378,32 @@ def test_end_to_end_checks_citations_to_end_of_document_sources(tmp_path, monkey
     assert "1 more citations not checked (max-citations: 3)" in out
     assert "cited without a URL or DOI, so not checked: [2]" in out
     assert code == 1  # the contradicted citation is a fix
+
+
+def test_citation_reasons_are_spelled_out():
+    src = lc.Source("[1]", "", [9], url="https://x")
+    rows = lc.citation_rows([
+        (lc.Citation("a.md", 1, "s", src), {"verdict": "Not checked", "citation": {"reason": "blocked"}}),
+        (lc.Citation("a.md", 2, "s", src), {"verdict": "Not checked", "citation": {"reason": "no_text"}}),
+        (lc.Citation("a.md", 3, "s", src), {"verdict": "Unsupported", "rationale": "Not there.",
+                                            "citation": {"reason": "quote_not_in_source"}}),
+        (lc.Citation("a.md", 4, "s", src), {"verdict": "Not checked", "citation": {"reason": "brand_new_reason"}}),
+    ])
+    assert rows[0].triage == "not_checked" and "blocked Lenz's reader" in rows[0].rationale
+    assert "no readable text" in rows[1].rationale
+    assert rows[2].rationale == "Not there. (the quoted words are not in the source)"
+    assert rows[3].rationale == "Brand new reason."
+
+
+def test_failed_checks_are_not_checked_and_say_the_credit_was_refunded():
+    ex = lc.build_excerpt("a.md", "Paris is the capital of France.", None)
+    rows = lc.rows_from({"findings": [
+        {"statement": "Paris is the capital of France.", "status": "failed", "verdict": None, "triage": "fix",
+         "failure": {"code": "upstream_unavailable", "detail": "The research providers were unavailable."}},
+    ]}, ex)
+    assert rows[0].triage == "not_checked" and rows[0].failed
+    assert rows[0].verdict == "Check failed"
+    assert "refunded" in rows[0].rationale and "research providers were unavailable" in rows[0].rationale
+    pairs = [(lc.Citation("a.md", 1, "s", lc.Source("[1]", "", [9], url="https://x")),
+              {"status": "failed", "failure": {"code": "internal"}})]
+    assert lc.citation_rows(pairs)[0].failed

@@ -29,6 +29,7 @@ class Fake(BaseHTTPRequestHandler):
     """
 
     reviews: list = []  # (body, headers) of every POST /review
+    polls: list = []  # headers of every GET /reviews/{id}
     fail_with: list = []  # status codes to answer POST /review with, in order, before succeeding
     comments: list = []
 
@@ -78,10 +79,16 @@ class Fake(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path.startswith("/repos/"):
             return self._json(200, Fake.comments)
+        Fake.polls.append(dict(self.headers))
         text = Fake.reviews[-1][0]["text"]
         findings = []
         for line in text.splitlines():
             if not line.strip():
+                continue
+            if "FAILS" in line:  # Lenz could not finish this check and refunds it
+                findings.append({"statement": line, "status": "failed", "verdict": None, "confidence": None,
+                                 "failure": {"code": "upstream_unavailable", "detail": "Out of time."},
+                                 "positions": [{"start": text.index(line)}]})
                 continue
             wrong = "1995" in line
             findings.append({"statement": line, "verdict": "False" if wrong else "True", "confidence": "high",
@@ -97,7 +104,7 @@ def run(cmd, cwd):
 
 @pytest.fixture
 def server(monkeypatch):
-    Fake.reviews, Fake.fail_with, Fake.comments = [], [], []
+    Fake.reviews, Fake.polls, Fake.fail_with, Fake.comments = [], [], [], []
     srv = HTTPServer(("127.0.0.1", 0), Fake)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     url = f"http://127.0.0.1:{srv.server_port}"
@@ -273,7 +280,7 @@ def test_supplied_sources_are_read_from_the_pr_base(server, tmp_path, monkeypatc
     lc.main()
     sent = Fake.reviews[-1][0]["supplied_sources"]
     assert sent == [{"text": "The widget supports 50 users.\n", "title": "refs/spec.txt"}]
-    assert {k.lower(): v for k, v in Fake.reviews[-1][1].items()}.get("x-lenz-api-version") == lc.CHECK_API_VERSION
+    assert {k.lower(): v for k, v in Fake.reviews[-1][1].items()}.get("x-lenz-api-version") == lc.API_VERSION
 
 
 def test_no_supplied_sources_by_default(server, tmp_path, monkeypatch):
@@ -281,7 +288,26 @@ def test_no_supplied_sources_by_default(server, tmp_path, monkeypatch):
     start(monkeypatch, tmp_path, repo, base)
     lc.main()
     assert "supplied_sources" not in Fake.reviews[-1][0]
-    assert "x-lenz-api-version" not in {k.lower() for k in Fake.reviews[-1][1]}
+
+
+def test_every_request_sends_the_api_version(server, tmp_path, monkeypatch):
+    repo, base = make_repo(tmp_path, {"a.md": "# A\n"}, {"a.md": DOC_A})
+    start(monkeypatch, tmp_path, repo, base)
+    lc.main()
+    for headers in [h for _, h in Fake.reviews] + Fake.polls:
+        assert {k.lower(): v for k, v in headers.items()}.get("x-lenz-api-version") == "2026-10-11"
+
+
+def test_a_failed_check_is_reported_not_cached_and_does_not_fail_the_job(server, tmp_path, monkeypatch):
+    doc = DOC_A.replace("Python was first released in 1995.", "This sentence FAILS to finish in the time Lenz has.")
+    repo, base = make_repo(tmp_path, {"a.md": "# A\n"}, {"a.md": doc})
+    summary = start(monkeypatch, tmp_path, repo, base, url=server, fail_on="fix")
+    assert lc.main() == 0
+    out = summary.read_text().split(lc.MARKER)[-1]
+    assert "Check failed" in out and "refunded its credit" in out and "Out of time." in out
+    lc.main()  # the paragraph with the failed check is sent again; the other one is reused
+    sent = Fake.reviews[-1][0]["text"]
+    assert len(Fake.reviews) == 2 and "FAILS" in sent and "1889" not in sent
 
 
 def test_supplied_sources_respect_lenz_limits(tmp_path, monkeypatch):

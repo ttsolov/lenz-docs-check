@@ -44,9 +44,10 @@ GITHUB_COMMENT_LIMIT = 65536
 # flight (429) and providers down or no capacity (503). 500 and 504 are taken
 # as transient too. 402 (out of credits) never succeeds on retry.
 RETRY_STATUS = {429, 500, 503, 504}
-# /check exists only from this API version on. /review keeps the account's
-# default version, whose response format the parser was tested against.
-CHECK_API_VERSION = "2026-10-11"
+# Sent on every request, as Lenz asks. Without it Lenz answers in the
+# account's default version, which it removes on 2027-02-01; /check and
+# supplied_sources exist only from this version on.
+API_VERSION = "2026-10-11"
 HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 FENCE = re.compile(r"^\s*(```|~~~)")
 TRIAGE_ORDER = {"fix": 0, "review": 1, "not_checked": 2, "ok": 3}
@@ -57,6 +58,22 @@ CITATION_TRIAGE = {
     "contradicted": "fix",
     "unsupported": "fix",  # not in the source, quote missing, page or DOI not found
     "not checked": "not_checked",  # paywalled or unreadable: no verdict either way
+}
+# Why Lenz could not check a cited source, or why it found it unsupported
+# (`citation.reason`). Unknown reasons are shown as Lenz sends them.
+CITATION_REASONS = {
+    "blocked": "the site blocked Lenz's reader (bot protection); open the link yourself",
+    "no_text": "Lenz found no readable text on the page",
+    "partial_text": "Lenz could read only part of the page",
+    "login_required": "the page needs a login or a subscription",
+    "unsupported_site": "Lenz cannot read this site",
+    "no_statement": "no sentence cites this source",
+    "invalid_url": "the link is not a valid URL",
+    "page_not_found": "the page was not found",
+    "doi_not_found": "the DOI was not found",
+    "not_in_source": "the source does not say this",
+    "quote_not_in_source": "the quoted words are not in the source",
+    "metadata_mismatch": "the title, authors or date do not match the source",
 }
 
 
@@ -435,7 +452,7 @@ def _retry_after(e: urllib.error.HTTPError, body: dict, attempt: int) -> float:
     return min(2.0 * 2**attempt, 60.0) + random.uniform(0, 1)
 
 
-def lenz(method: str, path: str, key: str, body: dict | None = None, version: str | None = None) -> dict:
+def lenz(method: str, path: str, key: str, body: dict | None = None) -> dict:
     """Call the Lenz API, retrying rate limits and outages with backoff.
 
     A POST carries one Idempotency-Key for all its attempts, so a retry after a
@@ -445,9 +462,8 @@ def lenz(method: str, path: str, key: str, body: dict | None = None, version: st
         "Authorization": f"Bearer {key}",
         "Content-Type": "application/json",
         "User-Agent": "lenz-docs-check",
+        "X-Lenz-API-Version": API_VERSION,
     }
-    if version:
-        headers["X-Lenz-API-Version"] = version
     if method == "POST":
         headers["Idempotency-Key"] = uuid.uuid4().hex
     data = json.dumps(body).encode() if body is not None else None
@@ -481,7 +497,7 @@ def lenz(method: str, path: str, key: str, body: dict | None = None, version: st
     raise AssertionError("unreachable")
 
 
-def _wait(job: dict, kind: str, poll_path: str, key: str, timeout: int, version: str | None = None) -> dict:
+def _wait(job: dict, kind: str, poll_path: str, key: str, timeout: int) -> dict:
     """Poll a queued review or check until it ends, at the pace Lenz asks for."""
     job_id = job.get(f"{kind}_id") or job.get("id")
     if job.get("status") in ("completed", "failed", "cancelled"):
@@ -492,7 +508,7 @@ def _wait(job: dict, kind: str, poll_path: str, key: str, timeout: int, version:
     wait = int(job.get("poll_after_seconds") or 5)
     while time.time() < deadline:
         time.sleep(max(3, wait))
-        res = lenz("GET", f"{poll_path}/{job_id}", key, version=version)
+        res = lenz("GET", f"{poll_path}/{job_id}", key)
         if res.get("status") in ("failed", "cancelled"):
             failure = res.get("failure") if isinstance(res.get("failure"), dict) else {}
             if failure.get("code") == "insufficient_credits":
@@ -508,13 +524,10 @@ def _wait(job: dict, kind: str, poll_path: str, key: str, timeout: int, version:
 
 def review(text: str, key: str, max_checks: int, timeout: int, sources: list[dict] | None = None) -> dict:
     body: dict = {"text": text, "max_checks": max_checks, "suggest_edits": True}
-    # supplied_sources exists only from API version 2026-10-11 on; without
-    # sources keep the account's default version the parser was tested on.
-    version = CHECK_API_VERSION if sources else None
     if sources:
         body["supplied_sources"] = sources
-    job = lenz("POST", "/review", key, body, version=version)
-    return _wait(job, "review", "/reviews", key, timeout, version=version)
+    job = lenz("POST", "/review", key, body)
+    return _wait(job, "review", "/reviews", key, timeout)
 
 
 def check_citations(cites: list[Citation], key: str, timeout: int) -> tuple[list[tuple[Citation, dict]], int]:
@@ -528,8 +541,8 @@ def check_citations(cites: list[Citation], key: str, timeout: int) -> tuple[list
     for n in range(0, len(cites), 20):
         batch = cites[n : n + 20]
         body = {"verifier": "citation", "items": [c.item() for c in batch]}
-        job = lenz("POST", "/check", key, body, version=CHECK_API_VERSION)
-        res = _wait(job, "check", "/checks", key, timeout, version=CHECK_API_VERSION)
+        job = lenz("POST", "/check", key, body)
+        res = _wait(job, "check", "/checks", key, timeout)
         reported = credits_of(res)
         charged += len(batch) if reported is None else reported
         findings = [f for f in res.get("findings") or [] if isinstance(f, dict)]
@@ -673,10 +686,38 @@ class Row:
     url: str
     source: str = ""  # Markdown link to the cited source, for citation checks
     cached: bool = False  # reused from an earlier run on this PR, not charged again
+    failed: bool = False  # Lenz could not finish this check and refunded it; never cached
+
+
+FAILED_NOTE = "Lenz could not finish this check and refunded its credit; it is tried again on the next run"
+
+
+def failure_of(f: dict) -> str | None:
+    """Why Lenz could not finish a finding (status `failed`), or None when it did."""
+    failure = f.get("failure") if isinstance(f.get("failure"), dict) else {}
+    if f.get("status") != "failed" and not failure:
+        return None
+    why = (failure.get("detail") or failure.get("code") or "").strip().rstrip(".")
+    return f"{FAILED_NOTE}: {why}." if why else f"{FAILED_NOTE}."
+
+
+def citation_reason(f: dict) -> str:
+    """Lenz's citation reason in words, or "" when it gives none."""
+    detail = f.get("citation") if isinstance(f.get("citation"), dict) else {}
+    code = str(detail.get("reason") or f.get("unchecked_reason") or "").strip()
+    return CITATION_REASONS.get(code, code.replace("_", " "))
+
+
+def with_reason(rationale: str, reason: str) -> str:
+    if reason and reason.lower() not in rationale.lower():
+        return f"{rationale} ({reason})" if rationale else reason[:1].upper() + reason[1:] + "."
+    return rationale
 
 
 def triage_of(f: dict) -> str:
     """Use Lenz's triage when it sends one, else derive it from the verdict label."""
+    if failure_of(f):
+        return "not_checked"
     t = (f.get("triage") or "").lower()
     if t in TRIAGE_ORDER:
         return t
@@ -755,17 +796,24 @@ def rows_from(result: dict, ex: Excerpt) -> list[Row]:
         if start is None and statement:
             found = ex.text.find(statement[:60])
             start = found if found >= 0 else None
+        failure = failure_of(f)
+        rationale = (f.get("rationale") or f.get("reason") or "").strip()
+        if failure:
+            rationale = failure
+        elif f.get("verifier") == "citation":
+            rationale = with_reason(rationale, citation_reason(f))
         rows.append(
             Row(
                 path=ex.path,
                 line=ex.line_at(start),
                 triage=triage_of(f),
-                verdict=f.get("verdict") or f.get("finding_label") or "",
+                verdict=f.get("verdict") or f.get("finding_label") or ("Check failed" if failure else ""),
                 confidence=f.get("confidence") or "",
                 statement=statement,
-                rationale=(f.get("rationale") or f.get("reason") or "").strip(),
+                rationale=rationale,
                 suggestion=(sug.get("rewrite") or "").strip() if isinstance(sug, dict) else str(sug).strip(),
                 url=f.get("lenz_url") or f.get("url") or f.get("verification_url") or fact.get("url") or "",
+                failed=bool(failure),
             )
         )
     return rows
@@ -775,23 +823,22 @@ def citation_rows(pairs: list[tuple[Citation, dict]]) -> list[Row]:
     rows = []
     for c, f in pairs:
         detail = f.get("citation") if isinstance(f.get("citation"), dict) else {}
-        reason = (detail.get("reason") or "").replace("_", " ")
-        rationale = (f.get("rationale") or detail.get("hint") or reason or "").strip()
-        if reason and reason not in rationale.lower():
-            rationale = f"{rationale} ({reason})" if rationale else reason
+        failure = failure_of(f)
+        rationale = failure or with_reason((f.get("rationale") or detail.get("hint") or "").strip(), citation_reason(f))
         target = c.source.url or f"https://doi.org/{c.source.doi}"
         rows.append(
             Row(
                 path=c.path,
                 line=c.line,
                 triage=triage_of(f),
-                verdict=f.get("verdict") or f.get("finding_label") or "Not checked",
+                verdict=f.get("verdict") or f.get("finding_label") or ("Check failed" if failure else "Not checked"),
                 confidence=f.get("confidence") or "",
                 statement=c.statement,
                 rationale=rationale,
                 suggestion=(detail.get("snippet") or "").strip() if triage_of(f) != "ok" else "",
                 url=f.get("lenz_url") or f.get("url") or "",
                 source=f"[{c.source.label}]({target})",
+                failed=bool(failure),
             )
         )
     return rows
@@ -1083,12 +1130,18 @@ def main() -> int:
                     print(f"::warning::Lenz returned no claims for {path}. Response shape: {describe_shape(result)}")
                 for _, h in fresh:
                     new_cache[h] = []
+                retry: set[str] = set()  # paragraphs with a failed check are sent again next run
                 for r in found:
                     b, h = _block_for(r, fresh, lines)
                     new_cache[h].append(row_to_cache(r, b[0] + 1))
+                    if r.failed:
+                        retry.add(h)
+                for h in retry:
+                    new_cache.pop(h, None)
             else:
                 incomplete = True
-                notes.append(f"`{path}`: the Lenz review ended as `{result.get('status')}`; not every claim was checked.")
+                notes.append(f"`{path}`: the Lenz review ended as `{result.get('status')}`; not every claim was checked. "
+                             "Lenz refunds the checks it could not finish.")
             rows += found
         elif not fresh_cites and not reused:
             print(f"{path}: nothing checkable changed, skipped.")

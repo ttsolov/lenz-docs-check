@@ -4,6 +4,16 @@ All notable changes to this action. Versions follow [semantic versioning](https:
 
 ## [Unreleased]
 
+## [1.2.2] - 2026-12-18
+
+### Changed
+- Every Lenz request now sends `X-Lenz-API-Version: 2026-10-11`, as Lenz asks, not only citation checks and reviews with supplied sources. Without the header Lenz answers in the account's default version, which it removes on 2027-02-01.
+- The reason Lenz gives for a citation it could not check, or found unsupported, is spelled out in the comment. A site that blocks Lenz's reader (the new reason `blocked`) now reads as such, not as a page with no text.
+- README: `fail-on: fix` is the setting Lenz recommends for CI (fix blocks, review is information). The default stays `none`.
+
+### Fixed
+- A check Lenz could not finish (`status: failed`) was shown as "to review" or "to fix" from its leftover fields. It is now "Check failed" among the not-checked findings, with Lenz's reason and a note that Lenz refunded its credit. It does not fail the job, and its paragraph is not cached, so the next run checks it again.
+
 ## [1.2.1] - 2026-12-14
 
 ### Fixed
@@ -56,7 +66,8 @@ Broken: `action.yml` does not parse. Do not use.
 
 - First version: checks changed Markdown paragraphs, skips code blocks, maps findings to lines, one updatable PR comment, optional `fail-on`.
 
-[Unreleased]: https://github.com/ttsolov/lenz-docs-check/compare/v1.2.1...HEAD
+[Unreleased]: https://github.com/ttsolov/lenz-docs-check/compare/v1.2.2...HEAD
+[1.2.2]: https://github.com/ttsolov/lenz-docs-check/compare/v1.2.1...v1.2.2
 [1.2.1]: https://github.com/ttsolov/lenz-docs-check/compare/v1.2.0...v1.2.1
 [1.2.0]: https://github.com/ttsolov/lenz-docs-check/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/ttsolov/lenz-docs-check/compare/v1.0.1...v1.1.0
