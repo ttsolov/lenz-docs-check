@@ -4,6 +4,23 @@ All notable changes to this action. Versions follow [semantic versioning](https:
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-19
+
+### Added
+- Push mode: on a `push` event the action checks the paragraphs changed across all commits of the push (`before..after`) and reports to one open issue per branch, adding a comment for each push with something to fix or review. A push whose last commit merges a pull request is skipped, since the PR run already checked it (`skip-pr-merges`, default on). New inputs `push-report` (`issue`, `commit` or `none`), `skip-pr-merges` and `issue-label`. The verdict cache is kept signed in the issue body, so re-running a push costs nothing. A shallow checkout fetches the base commit itself; a new branch is compared with the parent of its last commit; deleted branches and tags are skipped.
+- Command line: `python3 lenz_check.py FILE...` checks whole files, `--diff REF` only the paragraphs changed since a ref, `--staged` what is staged for commit. Findings print to the terminal (or as `--json`), `--fail-on fix` sets the exit code, and verdicts are cached in `.git/lenz-docs-check-cache`. The command line caps a run at 30 credits by default.
+- `exclude`: glob patterns of files never checked, even when they match `files`.
+- `skip-lines`: a regular expression of lines never sent to Lenz. The rest of the paragraph or table is sent as one piece, a change only to skipped lines checks nothing, citations on them are not checked, and a table left with only its header is dropped.
+- Manual runs (`workflow_dispatch`) check every matching file in full and report to the job summary.
+- A [pre-commit](https://pre-commit.com) hook (`.pre-commit-hooks.yaml`, id `lenz-docs-check`) that blocks a commit with a claim to fix.
+
+### Changed
+- The check itself is one function shared by pull requests, pushes and the command line. Pull request behaviour is unchanged.
+- Outside GitHub Actions, warnings print as plain text instead of workflow commands.
+
+### Fixed
+- A diff that cannot be made (a shallow checkout, a force push past the fetched history) stops with one error that says to use `fetch-depth: 0`, instead of a stack trace. A branch's first push (`before` all zeros) is compared with the previous commit instead of failing.
+
 ## [1.2.2] - 2026-12-18
 
 ### Changed

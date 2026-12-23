@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Fact-check changed Markdown in a pull request with the Lenz API.
+"""Fact-check changed Markdown with the Lenz API: in a pull request, on a
+push, or from the command line (`lenz_check.py --help`).
 
 Only the paragraphs touched by the PR are sent, so a one-line fix in a long
 document costs a few checks, not the whole file. Citations whose source sits
@@ -7,6 +8,7 @@ at the end of the document (footnotes, reference-style links, a numbered
 References list) are paired with their sentence and checked against the
 source itself. Findings come back as a
 single (updated) PR comment and as inline annotations on the changed lines.
+On a push they go to one open issue per branch instead.
 
 Spending is capped per run (`max-credits`), rate limits and outages are
 retried with backoff, and verdicts of paragraphs that did not change since the
@@ -75,6 +77,14 @@ CITATION_REASONS = {
     "quote_not_in_source": "the quoted words are not in the source",
     "metadata_mismatch": "the title, authors or date do not match the source",
 }
+
+
+def warn(message: str) -> None:
+    """A warning: a workflow annotation in GitHub Actions, plain text elsewhere."""
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        print(f"::warning::{message}")
+    else:
+        print(f"warning: {message}", file=sys.stderr)
 
 
 # --------------------------------------------------------------------------- diff
@@ -197,9 +207,25 @@ def git(*args: str) -> str:
     return subprocess.run(["git", *args], check=True, capture_output=True, text=True).stdout
 
 
-def changed_markdown(base: str, head: str, patterns: list[str]) -> list[str]:
-    out = git("diff", "--name-only", "--diff-filter=AM", f"{base}...{head}")
-    return [p for p in out.splitlines() if any(glob_match(p, pat) for pat in patterns)]
+def changed_markdown(revs: list[str], patterns: list[str], exclude: list[str] = ()) -> list[str]:
+    """Added or modified files matching `patterns` in `git diff <revs>`.
+
+    `revs` is `[base...head]` for a PR (what the branch changed since it left
+    its base), `[before, after]` for a push and `[ref]` for the working tree.
+    """
+    out = git("diff", "--name-only", "--diff-filter=AM", *revs)
+    return matching(out.splitlines(), patterns, exclude)
+
+
+def matching(paths: list[str], patterns: list[str], exclude: list[str] = ()) -> list[str]:
+    """Paths that match a pattern of `files` and none of `exclude`."""
+    return [p for p in paths if any(glob_match(p, pat) for pat in patterns)
+            and not any(glob_match(p, pat) for pat in exclude)]
+
+
+def skip_pattern(value: str) -> re.Pattern | None:
+    """The `skip-lines` regular expression, or None when it is empty."""
+    return re.compile(value) if value else None
 
 
 # --------------------------------------------------------------------------- citations
@@ -514,7 +540,7 @@ def _wait(job: dict, kind: str, poll_path: str, key: str, timeout: int) -> dict:
             if failure.get("code") == "insufficient_credits":
                 raise LenzError(f"Lenz {kind} {job_id} failed: not enough credits", 402, "insufficient_credits", failure)
             reason = failure.get("detail") or failure.get("code") or res.get("error") or res.get("message") or "no reason given"
-            print(f"::warning::Lenz {kind} {job_id} {res['status']}: {reason}")
+            warn(f"Lenz {kind} {job_id} {res['status']}: {reason}")
             return res
         if res.get("status") == "completed":
             return res
@@ -850,7 +876,7 @@ def _cell(s: str, limit: int = 300) -> str:
 
 
 def render(rows: list[Row], files: int, checks: int, notes: list[str] | None = None,
-           alerts: list[str] | None = None) -> str:
+           alerts: list[str] | None = None, where: str = "the changed paragraphs") -> str:
     rows = sorted(rows, key=lambda r: (TRIAGE_ORDER.get(r.triage, 9), r.path, r.line or 0))
     count = {t: sum(r.triage == t for r in rows) for t in TRIAGE_ORDER}
     reused = sum(r.cached for r in rows)
@@ -858,7 +884,7 @@ def render(rows: list[Row], files: int, checks: int, notes: list[str] | None = N
     for alert in alerts or []:
         out += ["> [!WARNING]", f"> {alert}", ""]
     out += [
-        f"{len(rows)} findings in the changed paragraphs of {files} file(s): "
+        f"{len(rows)} findings in {where} of {files} file(s): "
         f"**{count['fix']} to fix**, {count['review']} to review, {count['ok']} ok"
         + (f", {count['not_checked']} not checked" if count["not_checked"] else "")
         + f". Checks used: {checks}"
@@ -969,7 +995,142 @@ def upsert_comment(body: str, token: str, repo: str, pr: int, existing: dict | N
         gh("POST", f"{api}/repos/{repo}/issues/{pr}/comments", token, {"body": body})
 
 
-# --------------------------------------------------------------------------- main
+# --------------------------------------------------------------------------- push reports
+#
+# On a push there is no PR to comment on. Findings go to one open issue per
+# branch instead: each push with something to fix or review adds a comment
+# to it, and the issue body keeps the signed verdict cache. Close the issue
+# once the findings are dealt with; the next finding opens a new one.
+
+ZERO_SHA = "0" * 40
+EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"  # git's empty tree, the base of a first commit
+
+
+def push_marker(ref: str) -> str:
+    return f"<!-- lenz-docs-check push {ref} -->"
+
+
+def find_push_issue(token: str, repo: str, ref: str, label: str) -> dict | None:
+    """The open issue this action keeps for pushes to `ref`, written by itself
+    or by someone with write access (so an outsider's issue cannot pose as it)."""
+    api = os.environ.get("GITHUB_API_URL", "https://api.github.com")
+    marker = push_marker(ref)
+    queries = [f"labels={label}&"] if label else []
+    queries.append("")  # the label may have been removed by hand
+    for q in queries:
+        for page in range(1, 6):
+            issues = gh("GET", f"{api}/repos/{repo}/issues?state=open&{q}per_page=100&page={page}", token) or []
+            for i in issues:
+                if "pull_request" not in i and marker in (i.get("body") or "") and _trusted(i):
+                    return i
+            if len(issues) < 100:
+                break
+    return None
+
+
+def fit_cache(entries: dict, secret: str, limit: int) -> str:
+    """The cache tag, dropping the oldest entries until it fits in `limit` characters."""
+    items = list(entries.items())
+    while items:
+        tag = encode_cache(dict(items), secret)
+        if len(tag) <= limit:
+            return tag
+        items = items[: len(items) // 2]
+    return ""
+
+
+def push_issue_body(branch: str, ref: str, cache_tag: str) -> str:
+    return "\n".join([
+        push_marker(ref),
+        f"Fact-check findings for pushes to `{branch}`, from [lenz-docs-check](https://github.com/ttsolov/lenz-docs-check).",
+        "",
+        "Each push that changes Markdown with something to fix or review adds a comment below. "
+        "Close this issue once the findings are dealt with; the next finding opens a new one.",
+        "",
+        "<sub>Verdicts are a second pair of eyes, not a ruling. Powered by [Lenz](https://lenz.io).</sub>",
+        cache_tag,
+    ]).rstrip() + "\n"
+
+
+def report_push(mode: str, report: str, needs_attention: bool, token: str, repo: str, ref: str, sha: str,
+                label: str, existing: dict | None, cache: dict, key: str) -> None:
+    """Post a push's findings as an issue comment (`issue`) or a commit comment (`commit`)."""
+    api = os.environ.get("GITHUB_API_URL", "https://api.github.com")
+    branch = ref.removeprefix("refs/heads/")
+    if mode == "commit":
+        if needs_attention:
+            try:
+                gh("POST", f"{api}/repos/{repo}/commits/{sha}/comments", token, {"body": report})
+            except urllib.error.HTTPError as e:
+                warn(f"Could not comment on the commit (HTTP {e.code}). Grant `contents: write`.")
+        return
+    tag = fit_cache(cache, key, GITHUB_COMMENT_LIMIT - 4000) if cache else ""
+    body = push_issue_body(branch, ref, tag)
+    try:
+        if existing:
+            if (existing.get("body") or "") != body:
+                gh("PATCH", f"{api}/repos/{repo}/issues/{existing['number']}", token, {"body": body})
+        elif needs_attention:
+            new = {"title": f"Lenz fact check: findings on {branch}", "body": body}
+            if label:
+                new["labels"] = [label]
+            existing = gh("POST", f"{api}/repos/{repo}/issues", token, new)
+        if needs_attention and existing:
+            gh("POST", f"{api}/repos/{repo}/issues/{existing['number']}/comments", token, {"body": report})
+            print(f"Findings posted to issue #{existing['number']}.")
+    except urllib.error.HTTPError as e:
+        warn(f"Could not write the findings issue (HTTP {e.code}). Grant `issues: write`.")
+
+
+def push_range(event: dict) -> tuple[str, str] | None:
+    """(base, head) of a push, or None when there is nothing to check (a
+    deleted branch, a tag). The base commit is fetched if the checkout is
+    shallow; a new branch is compared with its first parent."""
+    after = event.get("after") or ""
+    ref = event.get("ref") or ""
+    if not after or after == ZERO_SHA or event.get("deleted") or not ref.startswith("refs/heads/"):
+        return None
+    before = event.get("before") or ""
+    if before and before != ZERO_SHA and not event.get("created"):
+        if not _has_commit(before):
+            try:
+                git("fetch", "--no-tags", "--depth=1", "origin", before)
+            except subprocess.CalledProcessError:
+                pass
+        if _has_commit(before):
+            return before, after
+        warn(f"The push's base commit {before[:7]} is not in the checkout and could not be fetched "
+             "(a force push?). Comparing with the parent of the last commit only.")
+    if not _has_commit(f"{after}~1"):
+        try:
+            git("fetch", "--no-tags", "--depth=2", "origin", after)
+        except subprocess.CalledProcessError:
+            pass
+    return (f"{after}~1" if _has_commit(f"{after}~1") else EMPTY_TREE), after
+
+
+def merged_pr_of(token: str, repo: str, sha: str, branch: str) -> int | None:
+    """The number of the merged PR into `branch` that `sha` came from, if any.
+
+    A PR's merge commit (or squash) is pushed to its base branch: the PR run
+    already checked it, so the push run would pay for the same paragraphs twice.
+    """
+    api = os.environ.get("GITHUB_API_URL", "https://api.github.com")
+    for p in gh("GET", f"{api}/repos/{repo}/commits/{sha}/pulls", token) or []:
+        if p.get("merged_at") and (p.get("base") or {}).get("ref") == branch:
+            return p.get("number")
+    return None
+
+
+def _has_commit(rev: str) -> bool:
+    try:
+        git("rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}")
+        return True
+    except subprocess.CalledProcessError:
+        return False
+
+
+# --------------------------------------------------------------------------- the check
 
 
 def env(name: str, default: str = "") -> str:
@@ -993,67 +1154,79 @@ def _block_for(row: Row, fresh: list[tuple[list[int], str]], lines: list[str]) -
     return fresh[0]
 
 
-def main() -> int:
-    key = env("LENZ_API_KEY")
-    if not key:
-        print("::error::lenz-api-key is empty. Add a LENZ_API_KEY secret (lenz.io/api-credentials).")
-        return 1
-    patterns = split_list(env("FILES", "**/*.md,*.md"))
-    scope = env("SCOPE", "changed")
-    max_checks = int(env("MAX_CHECKS", "15"))
-    max_files = int(env("MAX_FILES", "10"))
-    max_citations = int(env("MAX_CITATIONS", "10"))
-    max_credits = int(env("MAX_CREDITS", "100"))
-    use_cache = env("CACHE", "true") == "true"
-    source_patterns = split_list(env("SUPPLIED_SOURCES", ""))
-    fail_on = env("FAIL_ON", "none")
-    timeout = int(env("TIMEOUT", "600"))
+@dataclass
+class Settings:
+    key: str
+    max_checks: int = 15
+    max_citations: int = 10
+    max_credits: int = 100
+    timeout: int = 600
+    sources: list[dict] = field(default_factory=list)
+    skip_lines: re.Pattern | None = None  # lines never sent; a change only to them checks nothing
 
-    event = json.load(open(os.environ["GITHUB_EVENT_PATH"])) if os.environ.get("GITHUB_EVENT_PATH") else {}
-    pr = event.get("pull_request") or {}
-    base = env("BASE", pr.get("base", {}).get("sha") or event.get("before") or "HEAD~1")
-    head = env("HEAD", pr.get("head", {}).get("sha") or "HEAD")
 
-    files = changed_markdown(base, head, patterns)
-    if not files:
-        print("No changed Markdown files match.")
-        return 0
-    if len(files) > max_files:
-        print(f"::warning::{len(files)} files changed; checking the first {max_files} (max-files).")
-        files = files[:max_files]
+@dataclass
+class Target:
+    """One file to check: its text, and the 1-based lines that changed (None: all of it)."""
 
-    token = env("GITHUB_TOKEN")
-    repo = os.environ.get("GITHUB_REPOSITORY", "")
-    existing = None
-    if pr and token and repo:
-        try:
-            existing = find_comment(token, repo, pr["number"])
-        except (urllib.error.URLError, ValueError) as e:
-            print(f"::warning::Could not read the PR comments ({e}); no cache this run.")
-    old_cache = decode_cache(existing.get("body", ""), key) if use_cache and existing else {}
-    new_cache: dict[str, list[dict]] = {}
+    path: str
+    content: str
+    changed: set[int] | None
 
-    rows: list[Row] = []
-    notes: list[str] = []
-    alerts: list[str] = []
-    sources, source_notes = load_supplied_sources(source_patterns, base)
-    notes += source_notes
-    if sources:
-        print(f"Sending {len(sources)} supplied source(s) with each review.")
+
+@dataclass
+class Outcome:
+    rows: list[Row] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+    alerts: list[str] = field(default_factory=list)
+    checks: int = 0
+    incomplete: bool = False  # an API error or a cap left something unchecked
+    cache: dict = field(default_factory=dict)  # verdicts still in use, to keep for the next run
+
+    @property
+    def fixes(self) -> int:
+        return sum(r.triage == "fix" for r in self.rows)
+
+    @property
+    def reviews(self) -> int:
+        return sum(r.triage == "review" for r in self.rows)
+
+
+TABLE_SEPARATOR = re.compile(r"^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$")
+
+
+def visible_blocks(lines: list[str], blocks: list[list[int]], hidden: set[int]) -> list[list[int]]:
+    """Paragraphs without their `skip-lines`. A table keeps its other rows in one
+    piece; a table left with only its header row has nothing to check and is dropped."""
+    out = []
+    for b in blocks:
+        rest = [i for i in b if i not in hidden]
+        seps = [n for n, i in enumerate(rest) if TABLE_SEPARATOR.match(lines[i])]
+        if not rest or (seps and seps[-1] == len(rest) - 1):
+            continue
+        out.append(rest)
+    return out
+
+
+def check_targets(targets: list[Target], cfg: Settings, old_cache: dict) -> Outcome:
+    """Send what changed in each file to Lenz, reusing cached verdicts, within
+    the credit cap. Shared by pull requests, pushes and the command line."""
+    out = Outcome()
+    rows, notes, alerts, new_cache = out.rows, out.notes, out.alerts, out.cache
+    key, max_checks, max_citations, max_credits = cfg.key, cfg.max_checks, cfg.max_citations, cfg.max_credits
+    sources = cfg.sources
     # Verdicts depend on the sources Lenz was given, so a change to them is a cache miss.
     salt = hashlib.sha256(json.dumps(sources, sort_keys=True).encode()).hexdigest()[:16] if sources else ""
-    checks = 0
-    incomplete = False  # an API error left something unchecked
     stopped = ""  # why no more calls are made this run
     not_reached: list[str] = []
 
     def room() -> int | None:
-        return None if max_credits <= 0 else max_credits - checks
+        return None if max_credits <= 0 else max_credits - out.checks
 
     def failed(e: LenzError, path: str) -> None:
-        nonlocal incomplete, stopped
-        incomplete = True
-        print(f"::warning::{path}: {e}")
+        nonlocal stopped
+        out.incomplete = True
+        warn(f"{path}: {e}")
         if e.out_of_credits:
             stopped = "the Lenz account is out of credits"
             alerts.append(out_of_credits_message(e))
@@ -1066,27 +1239,30 @@ def main() -> int:
                               "running on the account) after several retries with backoff. Re-run the job later.")
             notes.append(f"`{path}`: could not be checked ({_cell(str(e), 160)}).")
 
-    for path in files:
+    for t in targets:
+        path, content, changed = t.path, t.content, t.changed
         if stopped:
             not_reached.append(path)
             continue
-        content = git("show", f"{head}:{path}")
         lines = content.splitlines()
-        changed = None if scope == "full" else added_lines(git("diff", "-U0", f"{base}...{head}", "--", path))
+        hidden = {i for i, line in enumerate(lines) if cfg.skip_lines.search(line)} if cfg.skip_lines else set()
+        if hidden and changed is not None:
+            changed = {n for n in changed if n - 1 not in hidden}
         cites: list[Citation] = []
         skip: set[int] = set()
         if max_citations > 0:
             cites, skip, no_link = find_citations(path, content, changed)
+            cites = [c for c in cites if c.line - 1 not in hidden]
             if no_link:
                 notes.append(f"`{path}`: cited without a URL or DOI, so not checked: {', '.join(no_link[:10])}.")
             if len(cites) > max_citations:
-                print(f"::warning::{path}: {len(cites)} citations to check; checking the first {max_citations} (max-citations).")
+                warn(f"{path}: {len(cites)} citations to check; checking the first {max_citations} (max-citations).")
                 notes.append(f"`{path}`: {len(cites) - max_citations} more citations not checked (max-citations: {max_citations}).")
                 cites = cites[:max_citations]
 
         fresh: list[tuple[list[int], str]] = []
         reused = 0
-        for b in selected_blocks(lines, changed, skip):
+        for b in visible_blocks(lines, selected_blocks(lines, changed, skip), hidden):
             h = cache_key("p", "\n".join(lines[i] for i in b), salt)
             if h in old_cache:
                 new_cache[h] = old_cache[h]
@@ -1116,18 +1292,18 @@ def main() -> int:
             cap = max_checks if left is None else min(max_checks, left)
             print(f"{path}: sending {len(ex.text)} characters to Lenz (max {cap} checks)…")
             try:
-                result = review(ex.text, key, cap, timeout, sources)
+                result = review(ex.text, key, cap, cfg.timeout, sources)
             except LenzError as e:
                 failed(e, path)
                 continue
             found = rows_from(result, ex)
             reported = credits_of(result)
-            checks += len(found) if reported is None else reported
+            out.checks += len(found) if reported is None else reported
             print(f"{path}: Lenz review {result.get('review_id')}: {len(found)} claims checked.")
             if result.get("status") == "completed":
                 if not found:
                     # Most likely a response format this version does not know; field names help a bug report.
-                    print(f"::warning::Lenz returned no claims for {path}. Response shape: {describe_shape(result)}")
+                    warn(f"Lenz returned no claims for {path}. Response shape: {describe_shape(result)}")
                 for _, h in fresh:
                     new_cache[h] = []
                 retry: set[str] = set()  # paragraphs with a failed check are sent again next run
@@ -1139,7 +1315,7 @@ def main() -> int:
                 for h in retry:
                     new_cache.pop(h, None)
             else:
-                incomplete = True
+                out.incomplete = True
                 notes.append(f"`{path}`: the Lenz review ended as `{result.get('status')}`; not every claim was checked. "
                              "Lenz refunds the checks it could not finish.")
             rows += found
@@ -1157,11 +1333,11 @@ def main() -> int:
                 continue
             print(f"{path}: checking {len(fresh_cites)} citation(s) to sources at the end of the document…")
             try:
-                pairs, charged = check_citations([c for c, _ in fresh_cites], key, timeout)
+                pairs, charged = check_citations([c for c, _ in fresh_cites], key, cfg.timeout)
             except LenzError as e:  # the prose review already ran: report it rather than lose it
                 failed(e, path)
                 continue
-            checks += charged
+            out.checks += charged
             new_rows = citation_rows(pairs)
             rows += new_rows
             for (c, h), r in zip(fresh_cites, new_rows):
@@ -1170,40 +1346,339 @@ def main() -> int:
 
     if not_reached:
         notes.append(f"Not checked because {stopped}: {', '.join(f'`{p}`' for p in not_reached)}.")
-        print(f"::warning::Not checked because {stopped}: {', '.join(not_reached)}")
+        warn(f"Not checked because {stopped}: {', '.join(not_reached)}")
+    return out
+
+
+def gate(out: Outcome, fail_on: str) -> int:
+    """Exit code: 1 when `fail-on` is hit, or when it is set and not everything could be checked."""
+    message = ""
+    if (fail_on == "fix" and out.fixes) or (fail_on == "review" and out.fixes + out.reviews):
+        message = f"Lenz found {out.fixes} to fix and {out.reviews} to review (fail-on: {fail_on})."
+    elif out.incomplete and fail_on != "none":
+        message = f"Lenz could not check everything (fail-on: {fail_on}), so this run cannot pass the gate."
+    if not message:
+        return 0
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        print(f"::error::{message}")
+    else:
+        print(f"error: {message}", file=sys.stderr)
+    return 1
+
+
+# --------------------------------------------------------------------------- GitHub Action
+
+
+def main() -> int:
+    """The GitHub Action: a pull request (one PR comment) or a push (one issue per branch)."""
+    key = env("LENZ_API_KEY")
+    if not key:
+        print("::error::lenz-api-key is empty. Add a LENZ_API_KEY secret (lenz.io/api-credentials).")
+        return 1
+    patterns = split_list(env("FILES", "**/*.md,*.md"))
+    scope = env("SCOPE", "changed")
+    max_files = int(env("MAX_FILES", "10"))
+    use_cache = env("CACHE", "true") == "true"
+    fail_on = env("FAIL_ON", "none")
+    push_report = env("PUSH_REPORT", "issue")
+    label = env("ISSUE_LABEL", "lenz-docs-check")
+    exclude = split_list(env("EXCLUDE", ""))
+    try:
+        skip_lines = skip_pattern(env("SKIP_LINES", ""))
+    except re.error as e:
+        print(f"::error::skip-lines is not a valid regular expression: {e}")
+        return 1
+    cfg = Settings(key=key, max_checks=int(env("MAX_CHECKS", "15")), max_citations=int(env("MAX_CITATIONS", "10")),
+                   max_credits=int(env("MAX_CREDITS", "100")), timeout=int(env("TIMEOUT", "600")),
+                   skip_lines=skip_lines)
+
+    event = json.load(open(os.environ["GITHUB_EVENT_PATH"])) if os.environ.get("GITHUB_EVENT_PATH") else {}
+    pr = event.get("pull_request") or {}
+    is_push = not pr and os.environ.get("GITHUB_EVENT_NAME") == "push" and "after" in event
+    is_manual = not pr and os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+    if is_manual:  # a manual run checks every matching file in full
+        base = head = env("HEAD", "HEAD")
+        revs = []
+        scope = "full"
+    elif is_push:
+        span = push_range(event)
+        if span is None:
+            print("Nothing to check: a deleted branch or a tag.")
+            return 0
+        token, repo = env("GITHUB_TOKEN"), os.environ.get("GITHUB_REPOSITORY", "")
+        if env("SKIP_PR_MERGES", "true") == "true" and token and repo:
+            try:
+                number = merged_pr_of(token, repo, span[1], event["ref"].removeprefix("refs/heads/"))
+            except (urllib.error.URLError, ValueError) as e:
+                number = None
+                warn(f"Could not look up the PR of the pushed commit ({e}); checking it.")
+            if number:
+                print(f"This push merges PR #{number}, which was checked there; skipped (skip-pr-merges).")
+                return 0
+        base, head = env("BASE", span[0]), env("HEAD", span[1])
+        revs = [base, head]
+    else:
+        base = env("BASE", pr.get("base", {}).get("sha") or event.get("before") or "HEAD~1")
+        head = env("HEAD", pr.get("head", {}).get("sha") or "HEAD")
+        revs = [f"{base}...{head}"]
+
+    try:
+        if is_manual:
+            files = matching(git("ls-tree", "-r", "--name-only", head).splitlines(), patterns, exclude)
+        else:
+            files = changed_markdown(revs, patterns, exclude)
+    except subprocess.CalledProcessError as e:
+        print(f"::error::Could not diff {' '.join(revs) or head}: {(e.stderr or '').strip()[:300]} "
+              "The commits are not in the checkout: use `fetch-depth: 0` with actions/checkout.")
+        return 1
+    if not files:
+        print("No changed Markdown files match.")
+        return 0
+    if len(files) > max_files:
+        warn(f"{len(files)} files changed; checking the first {max_files} (max-files).")
+        files = files[:max_files]
+
+    token = env("GITHUB_TOKEN")
+    repo = os.environ.get("GITHUB_REPOSITORY", "")
+    ref = event.get("ref", "")
+    report_to = bool(token and repo and env("COMMENT", "true") == "true" and not is_manual)
+    existing = None
+    try:
+        if pr and token and repo:
+            existing = find_comment(token, repo, pr["number"])
+        elif is_push and report_to and push_report == "issue":
+            existing = find_push_issue(token, repo, ref, label)
+    except (urllib.error.URLError, ValueError) as e:
+        warn(f"Could not read the earlier report ({e}); no cache this run.")
+    old_cache = decode_cache(existing.get("body", ""), key) if use_cache and existing else {}
+
+    # Supplied sources come from the base: the PR base, or the state before the push.
+    cfg.sources, source_notes = load_supplied_sources(split_list(env("SUPPLIED_SOURCES", "")),
+                                                      base if base != EMPTY_TREE else head)
+    if cfg.sources:
+        print(f"Sending {len(cfg.sources)} supplied source(s) with each review.")
+    targets = [
+        Target(path, git("show", f"{head}:{path}"),
+               None if scope == "full" else added_lines(git("diff", "-U0", *revs, "--", path)))
+        for path in files
+    ]
+    out = check_targets(targets, cfg, old_cache)
+    out.notes[:0] = source_notes
+    rows = out.rows
 
     annotate(rows)
-    body = render(rows, len(files), checks, notes, alerts)
+    where = "the whole text" if is_manual or scope == "full" else "the changed paragraphs"
+    if is_push and scope != "full":
+        server = os.environ.get("GITHUB_SERVER_URL", "https://github.com")
+        short = f"{base[:7]}..{head[:7]}" if base != EMPTY_TREE else head[:7]
+        where = f"the paragraphs changed by the push [{short}]({server}/{repo}/compare/{base}...{head})" \
+            if base != EMPTY_TREE and repo else f"the paragraphs changed by the push `{short}`"
+    body = render(rows, len(files), out.checks, out.notes, out.alerts, where)
     if os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as fh:
             fh.write(body + "\n")
-    if pr and token and repo and env("COMMENT", "true") == "true":
+    if pr and report_to:
         comment = body
-        if use_cache and new_cache:
-            tagged = body + "\n" + encode_cache(new_cache, key)
+        if use_cache and out.cache:
+            tagged = body + "\n" + encode_cache(out.cache, key)
             if len(tagged) < GITHUB_COMMENT_LIMIT - 1000:
                 comment = tagged
             else:
-                print("::warning::The verdict cache does not fit in the PR comment; the next run checks everything again.")
+                warn("The verdict cache does not fit in the PR comment; the next run checks everything again.")
         try:
             upsert_comment(comment, token, repo, pr["number"], existing)
         except urllib.error.HTTPError as e:
-            print(f"::warning::Could not comment on the PR (HTTP {e.code}). Grant `pull-requests: write`.")
+            warn(f"Could not comment on the PR (HTTP {e.code}). Grant `pull-requests: write`.")
+    elif is_push and report_to and push_report in ("issue", "commit"):
+        # Keep earlier verdicts too: a revert or a re-run of an old push is then free.
+        cache = {**out.cache, **{k: v for k, v in old_cache.items() if k not in out.cache}} if use_cache else {}
+        report_push(push_report, body, bool(out.fixes + out.reviews or out.alerts), token, repo, ref, head,
+                    label, existing, cache, key)
 
-    fixes = sum(r.triage == "fix" for r in rows)
-    reviews = sum(r.triage == "review" for r in rows)
     if os.environ.get("GITHUB_OUTPUT"):
         with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
-            fh.write(f"fix={fixes}\nreview={reviews}\nok={len(rows) - fixes - reviews}\nchecks={checks}\n"
-                     f"cached={sum(r.cached for r in rows)}\n")
-    if (fail_on == "fix" and fixes) or (fail_on == "review" and fixes + reviews):
-        print(f"::error::Lenz found {fixes} to fix and {reviews} to review (fail-on: {fail_on}).")
-        return 1
-    if incomplete and fail_on != "none":
-        print(f"::error::Lenz could not check everything (fail-on: {fail_on}), so this run cannot pass the gate.")
-        return 1
-    return 0
+            fh.write(f"fix={out.fixes}\nreview={out.reviews}\nok={len(rows) - out.fixes - out.reviews}\n"
+                     f"checks={out.checks}\ncached={sum(r.cached for r in rows)}\n")
+    return gate(out, fail_on)
+
+
+# --------------------------------------------------------------------------- command line
+
+CLI_HELP = """\
+Fact-check Markdown files with the Lenz API, from your terminal or a git hook.
+
+examples:
+  lenz_check.py README.md docs/guide.md     check whole files
+  lenz_check.py --diff main                 check the paragraphs changed since main
+  lenz_check.py --staged --fail-on fix      a commit hook: block a commit with a claim to fix
+
+The Lenz API key is read from the LENZ_API_KEY environment variable.
+Verdicts are cached in .git/lenz-docs-check-cache, so an unchanged paragraph
+is not paid for twice.
+"""
+
+
+def _plain_md(s: str) -> str:
+    """A note or alert from the Markdown report, readable in a terminal."""
+    s = re.sub(r"\[([^\]]+)\]\((https?://[^)]+)\)", r"\1 (\2)", s)
+    return s.replace("**", "").replace("`", "").replace("*", "")
+
+
+def print_text(out: Outcome, files: int) -> None:
+    labels = {"fix": "FIX", "review": "REVIEW", "ok": "ok", "not_checked": "not checked"}
+    for r in sorted(out.rows, key=lambda r: (TRIAGE_ORDER.get(r.triage, 9), r.path, r.line or 0)):
+        where = f"{r.path}:{r.line}" if r.line else r.path
+        verdict = r.verdict + (f" ({r.confidence})" if r.confidence else "")
+        print(f"{where}: {labels.get(r.triage, r.triage)}: {verdict}: {' '.join(r.statement.split())}")
+        if r.triage in ("fix", "review", "not_checked"):
+            if r.source:
+                print(f"    cites {_plain_md(r.source)}")
+            if r.rationale:
+                print(f"    why: {' '.join(r.rationale.split())}")
+            if r.suggestion:
+                print(f"    {'source says' if r.source else 'suggestion'}: {' '.join(r.suggestion.split())}")
+            if r.url:
+                print(f"    {r.url}")
+    for alert in out.alerts:
+        print(f"warning: {_plain_md(alert)}")
+    for note in out.notes:
+        print(f"note: {_plain_md(note)}")
+    ok = len(out.rows) - out.fixes - out.reviews
+    reused = sum(r.cached for r in out.rows)
+    print(f"Lenz: {out.fixes} to fix, {out.reviews} to review, {ok} ok or not checked, in {files} file(s). "
+          f"Checks used: {out.checks}" + (f" ({reused} findings reused from the cache)." if reused else "."))
+
+
+def cli(argv: list[str]) -> int:
+    import argparse
+    import contextlib
+
+    ap = argparse.ArgumentParser(prog="lenz_check.py", description=CLI_HELP,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("files", nargs="*", help="Markdown files to check (default with --diff: every changed file matching --files)")
+    ap.add_argument("--diff", metavar="REF", help="check only the paragraphs changed since REF (a branch, tag or commit; HEAD for a commit hook)")
+    ap.add_argument("--staged", action="store_true", help="check what is staged for commit (the index against HEAD), for a git hook")
+    ap.add_argument("--files", dest="patterns", default="**/*.md,*.md", help="globs of files to check with --diff and no files given (default: %(default)s)")
+    ap.add_argument("--exclude", default="", help="globs of files never checked, even when named or matching --files")
+    ap.add_argument("--skip-lines", default="", metavar="REGEX", help="lines matching REGEX are never sent; a change only to them checks nothing")
+    ap.add_argument("--fail-on", choices=("none", "fix", "review"), default="none", help="exit 1 on a finding to fix, or to fix or review (default: none)")
+    ap.add_argument("--max-checks", type=int, default=15, help="most Lenz checks per file (default: %(default)s)")
+    ap.add_argument("--max-citations", type=int, default=10, help="most end-of-document citations checked per file, 0 for none (default: %(default)s)")
+    ap.add_argument("--max-credits", type=int, default=30, help="most credits this run may spend, 0 for no cap (default: %(default)s)")
+    ap.add_argument("--sources", default="", help="globs of files sent to Lenz as supplied sources, read from --diff REF (or HEAD)")
+    ap.add_argument("--timeout", type=int, default=600, help="seconds to wait for each review (default: %(default)s)")
+    ap.add_argument("--no-cache", action="store_true", help="do not reuse or keep verdicts")
+    ap.add_argument("--json", action="store_true", help="print the findings as JSON")
+    args = ap.parse_args(argv)
+    try:
+        skip_lines = skip_pattern(args.skip_lines)
+    except re.error as e:
+        ap.error(f"--skip-lines is not a valid regular expression: {e}")
+    exclude = split_list(args.exclude)
+
+    key = os.environ.get("LENZ_API_KEY", "").strip()
+    if not key:
+        print("error: set LENZ_API_KEY to your Lenz API key (lenz.io/api-credentials).", file=sys.stderr)
+        return 2
+    if args.staged and args.diff:
+        ap.error("use --staged or --diff, not both")
+    if not args.files and not args.diff and not args.staged:
+        ap.print_usage(sys.stderr)
+        print("error: name the files to check, or use --diff REF or --staged.", file=sys.stderr)
+        return 2
+
+    in_git = True
+    try:
+        git_dir = git("rev-parse", "--git-dir").strip()
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        in_git, git_dir = False, ""
+    if (args.diff or args.staged) and not in_git:
+        print("error: --diff and --staged need a git repository.", file=sys.stderr)
+        return 2
+    if not args.files and in_git:
+        # Paths from git are relative to the top of the repository.
+        os.chdir(git("rev-parse", "--show-toplevel").strip())
+        git_dir = git("rev-parse", "--git-dir").strip()
+
+    ref = "HEAD" if args.staged else args.diff
+    revs: list[str] | None = None  # None: every line counts as changed
+    if ref:
+        if _has_commit(ref):
+            revs = ["--cached", ref] if args.staged else [ref]
+        elif ref != "HEAD":
+            print(f"error: {ref} is not a commit in this repository.", file=sys.stderr)
+            return 2
+        elif args.staged:
+            revs = ["--cached", EMPTY_TREE]  # the first commit of a new repository: every staged line is new
+    if args.files:
+        paths = [p for p in args.files if not any(glob_match(os.path.normpath(p), pat) for pat in exclude)]
+    elif revs:
+        paths = changed_markdown(revs, split_list(args.patterns), exclude)
+    else:
+        paths = matching(git("ls-files").splitlines(), split_list(args.patterns), exclude)
+    targets: list[Target] = []
+    for path in paths:
+        try:
+            if args.staged:
+                content = git("show", f":{path}" if os.path.isabs(path) else f":./{path}")  # the staged text, not unstaged edits in the working tree
+            else:
+                with open(path, encoding="utf-8") as fh:
+                    content = fh.read()
+        except (OSError, UnicodeDecodeError, subprocess.CalledProcessError) as e:
+            print(f"error: cannot read {path}: {e}", file=sys.stderr)
+            return 2
+        changed = None
+        if revs:
+            changed = added_lines(git("diff", "-U0", *revs, "--", path))
+            if not changed and not args.staged and path in git("ls-files", "--others", "--exclude-standard", "--", path).splitlines():
+                changed = None  # a new file git does not track yet: all of it is new
+        targets.append(Target(path, content, changed))
+    if not targets:
+        print("No changed Markdown files match.")
+        return 0
+
+    cfg = Settings(key=key, max_checks=args.max_checks, max_citations=args.max_citations,
+                   max_credits=args.max_credits, timeout=args.timeout, skip_lines=skip_lines)
+    notes: list[str] = []
+    if args.sources:
+        cfg.sources, notes = load_supplied_sources(split_list(args.sources), ref if revs and ref else "HEAD")
+
+    cache_file = os.path.join(git_dir, "lenz-docs-check-cache") if in_git and not args.no_cache else ""
+    old_cache: dict = {}
+    if cache_file and os.path.exists(cache_file):
+        with open(cache_file, encoding="utf-8") as fh:
+            old_cache = decode_cache(fh.read(), key)
+
+    # Progress lines go to stderr, so stdout holds only the report.
+    with contextlib.redirect_stdout(sys.stderr):
+        out = check_targets(targets, cfg, old_cache)
+    out.notes[:0] = notes
+
+    if cache_file:
+        merged = {**out.cache, **{k: v for k, v in old_cache.items() if k not in out.cache}}
+        try:
+            with open(cache_file, "w", encoding="utf-8") as fh:
+                fh.write(fit_cache(merged, key, 2_000_000))
+        except OSError as e:
+            warn(f"Could not write the cache ({e}).")
+
+    if args.json:
+        print(json.dumps({
+            "fix": out.fixes, "review": out.reviews, "checks": out.checks, "incomplete": out.incomplete,
+            "findings": [{k: v for k, v in r.__dict__.items()} for r in out.rows],
+            "notes": out.notes, "alerts": out.alerts,
+        }, indent=2, ensure_ascii=False))
+    else:
+        print_text(out, len(targets))
+    return gate(out, args.fail_on)
+
+
+def entry(argv: list[str]) -> int:
+    """The Action runs this file with no arguments inside GitHub Actions; anything else is the command line."""
+    if argv or os.environ.get("GITHUB_ACTIONS") != "true":
+        return cli(argv)
+    return main()
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(entry(sys.argv[1:]))

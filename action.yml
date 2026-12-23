@@ -1,5 +1,5 @@
 name: Lenz docs fact check
-description: Fact-check the Markdown changed in a pull request with the Lenz API. One PR comment, line notes. Unofficial.
+description: Fact-check the Markdown changed in a pull request or a push with the Lenz API, or all of it on a manual run. One PR comment or issue, line notes. Unofficial.
 author: Tsvetozar Tsolov
 branding:
   icon: eye
@@ -10,11 +10,17 @@ inputs:
     description: Lenz API key (lenz_…). Store it as a repository secret.
     required: true
   github-token:
-    description: "Token used to post the PR comment. Needs `pull-requests: write`."
+    description: "Token used to post the report. Needs `pull-requests: write` on PRs, `issues: write` on pushes (or `contents: write` with `push-report: commit`)."
     default: ${{ github.token }}
   files:
     description: Comma-separated glob patterns of files to check.
     default: "**/*.md,*.md"
+  exclude:
+    description: Comma-separated glob patterns of files never checked, even when they match `files`.
+    default: ""
+  skip-lines:
+    description: "A regular expression. Matching lines are never sent to Lenz, the rest of their paragraph or table is, and a change only to such lines checks nothing. Example: `^\\| *(Measured|Internal) `."
+    default: ""
   scope:
     description: "`changed` sends only the paragraphs touched by the PR; `full` sends whole files."
     default: changed
@@ -31,17 +37,26 @@ inputs:
     description: Most Lenz credits one run may spend, across all files. 0 means no cap. Reviews are capped to what is left, and no new call starts once it is spent.
     default: "100"
   cache:
-    description: Reuse the verdicts of paragraphs and citations unchanged since the last run on this PR, kept signed in the PR comment.
+    description: Reuse the verdicts of paragraphs and citations unchanged since the last run, kept signed in the PR comment (or the push issue).
     default: "true"
   supplied-sources:
-    description: Comma-separated glob patterns of files in your repository (specs, price lists, release notes) sent to Lenz as sources to check against. Read from the PR base, not the PR itself.
+    description: Comma-separated glob patterns of files in your repository (specs, price lists, release notes) sent to Lenz as sources to check against. Read from the PR base (or the commit before a push), not the change itself.
     default: ""
   fail-on:
     description: "`none` (report only), `fix` (fail on findings to fix) or `review` (fail on fix or review). With `fix` or `review`, a run that could not check everything (out of credits, rate limited) fails too."
     default: none
   comment:
-    description: Post or update one PR comment with the findings.
+    description: Post the report (the PR comment, or the push issue or commit comment). `false` keeps it to the job summary and line notes.
     default: "true"
+  push-report:
+    description: "On a push: `issue` (one open issue per branch, a comment per push with findings), `commit` (a comment on the pushed commit) or `none` (job summary only)."
+    default: issue
+  skip-pr-merges:
+    description: On a push, skip a commit that merges a pull request (merge or squash), since the PR run already checked it.
+    default: "true"
+  issue-label:
+    description: Label put on the push issue, and used to find it again.
+    default: lenz-docs-check
   timeout:
     description: Seconds to wait for each Lenz review.
     default: "600"
@@ -60,7 +75,7 @@ outputs:
     description: Lenz checks (credits) charged for this run.
     value: ${{ steps.check.outputs.checks }}
   cached:
-    description: Findings reused from earlier runs on this PR, not charged again.
+    description: Findings reused from earlier runs (on this PR, or on pushes to this branch), not charged again.
     value: ${{ steps.check.outputs.cached }}
 
 runs:
@@ -73,6 +88,8 @@ runs:
         INPUT_LENZ_API_KEY: ${{ inputs.lenz-api-key }}
         INPUT_GITHUB_TOKEN: ${{ inputs.github-token }}
         INPUT_FILES: ${{ inputs.files }}
+        INPUT_EXCLUDE: ${{ inputs.exclude }}
+        INPUT_SKIP_LINES: ${{ inputs.skip-lines }}
         INPUT_SCOPE: ${{ inputs.scope }}
         INPUT_MAX_CHECKS: ${{ inputs.max-checks }}
         INPUT_MAX_FILES: ${{ inputs.max-files }}
@@ -82,4 +99,7 @@ runs:
         INPUT_SUPPLIED_SOURCES: ${{ inputs.supplied-sources }}
         INPUT_FAIL_ON: ${{ inputs.fail-on }}
         INPUT_COMMENT: ${{ inputs.comment }}
+        INPUT_PUSH_REPORT: ${{ inputs.push-report }}
+        INPUT_ISSUE_LABEL: ${{ inputs.issue-label }}
+        INPUT_SKIP_PR_MERGES: ${{ inputs.skip-pr-merges }}
         INPUT_TIMEOUT: ${{ inputs.timeout }}

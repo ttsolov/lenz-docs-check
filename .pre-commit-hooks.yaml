@@ -1,0 +1,8 @@
+# For https://pre-commit.com. See "Before you commit" in the README.
+- id: lenz-docs-check
+  name: Lenz fact check
+  description: Fact-check the Markdown paragraphs staged for commit with the Lenz API (needs LENZ_API_KEY).
+  entry: lenz_check.py --staged --fail-on fix
+  language: script
+  types: [markdown]
+  require_serial: true

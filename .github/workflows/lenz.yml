@@ -1,18 +1,24 @@
-# Dogfood: run this action on its own pull requests that touch docs/.
+# Dogfood: run this action on its own pull requests and pushes that touch docs/.
+# Pushes to main or a test/** branch report to an issue (push mode).
 # Needs a LENZ_API_KEY repository secret. PRs from forks get no secrets, so they skip.
 name: Fact check docs
 
 on:
   pull_request:
     paths: ["docs/**/*.md"]
+  push:
+    branches: [main, "test/**"]
+    paths: ["docs/**/*.md"]
+  workflow_dispatch:
 
 permissions:
   contents: read
   pull-requests: write
+  issues: write
 
 jobs:
   lenz:
-    if: github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
