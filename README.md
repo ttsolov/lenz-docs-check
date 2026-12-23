@@ -105,7 +105,7 @@ With [pre-commit](https://pre-commit.com), add to `.pre-commit-config.yaml`:
 ```yaml
 repos:
   - repo: https://github.com/ttsolov/lenz-docs-check
-    rev: v1.3.0
+    rev: v1.4.0
     hooks:
       - id: lenz-docs-check
 ```
@@ -122,11 +122,11 @@ Mind the cost: every commit that touches Markdown spends checks. The cache keeps
 ## What it does
 
 - **Checks only what changed.** It sends the paragraphs a PR touches, not whole files, so a one-line fix in a long page costs a few checks. Use `scope: full` to check whole files.
-- **Checks sources kept at the end of a document.** A sentence that cites a footnote (`[^1]`), a reference-style link (`[text][label]`) or a numbered References list (`[1]`, `[2-4]`) is paired with that source, and Lenz reads the source to see whether it backs the sentence: Supported, Partly supported, Contradicted, Unsupported or Not checked, with the passage it found. Changing a link in the reference list re-checks every sentence that cites it.
+- **Checks sources kept at the end of a document.** When a changed paragraph cites a footnote (`[^1]`), a reference-style link (`[text][label]`) or a numbered References list (`[1]`, `[2-4]`), the definitions of those sources are sent along with it, and Lenz's review reads each source to see whether it backs the sentence: Supported, Partly supported, Contradicted, Unsupported or Not checked, with the passage it found. Claims and citations are checked in one review: a cited sentence still costs one check for its claim and one for its citation, but Lenz reads the citation with the paragraph around it. Changing a link in the reference list re-checks every paragraph that cites it.
 - **Skips code.** Fenced code blocks are left out: Lenz checks facts, not how code behaves.
 - **Points at the line.** Each finding is mapped back to its file and line, with the verdict, confidence, reason, a suggested rewrite and a link to the full Lenz report.
 - **One comment per PR.** The comment is updated on every push instead of piling up. The same report goes to the job summary.
-- **Does not pay twice.** Verdicts are kept in the PR comment, per paragraph and per citation. On the next push, paragraphs that did not change keep their verdicts and only edited ones are sent again, so pushing a typo fix to a long PR costs one paragraph, not the whole diff.
+- **Does not pay twice.** Verdicts are kept in the PR comment, per paragraph (with the sources it cites). On the next push, paragraphs that did not change keep their verdicts and only edited ones are sent again, so pushing a typo fix to a long PR costs one paragraph, not the whole diff.
 - **Spends what you allow.** `max-credits` caps what one run may spend across all files (100 by default). Rate limits and outages are retried with backoff, and an empty Lenz balance stops the run with a clear note in the comment instead of a red stack trace.
 - **Checks against your own sources.** `supplied-sources` sends files from your repository (a spec, a price list, release notes) to Lenz with each review, so internal facts that no public page records can still be checked.
 - **Report or gate.** By default it only reports. `fail-on: fix` fails the check when Lenz finds a claim to fix. That is the setting Lenz itself recommends for CI: let *fix* block a merge and treat *review* as information, since *review* is often a low-confidence verdict on a mostly accurate claim.
@@ -143,9 +143,9 @@ Mind the cost: every commit that touches Markdown spends checks. The cache keeps
 | `scope` | `changed` | `changed`: only touched paragraphs. `full`: whole files. |
 | `max-checks` | `15` | Most Lenz checks per file. Caps the cost of a run. |
 | `max-files` | `10` | Most files per run. |
-| `max-citations` | `10` | Most citations to end-of-document sources checked per file, one check each. `0` turns it off. |
+| `max-citations` | `10` | Extra review checks per file for citations to end-of-document sources, one check each. `0` sends no sources and checks no citations. |
 | `max-credits` | `100` | Most Lenz credits one run may spend, across all files. `0`: no cap. |
-| `cache` | `true` | Reuse verdicts of paragraphs and citations unchanged since the last run on this PR (or, on pushes, kept in the branch's issue). |
+| `cache` | `true` | Reuse verdicts of paragraphs (and the sources they cite) unchanged since the last run on this PR (or, on pushes, kept in the branch's issue). |
 | `supplied-sources` | (none) | Comma-separated globs of repository files sent to Lenz as sources. Read from the PR base, or the commit before a push. |
 | `fail-on` | `none` | `none` (report only), `fix`, or `review` (fail on fix or review). With `fix` or `review`, a run that could not check everything also fails. |
 | `comment` | `true` | Post the report: the PR comment, or on a push the issue or commit comment. |
@@ -200,7 +200,7 @@ Treat a verdict as a reviewer's note, not a ruling. Read the reason and the sour
 
 ## Cost
 
-Lenz bills by checks. A review spends roughly one check per factual claim or citation it looks at, so cost follows how much factual text a PR changes, not how long the files are. Each citation to an end-of-document source costs one more check. Per file, the defaults allow 15 review checks plus 10 citation checks, and `max-credits` caps the whole run at 100 credits. Each review is capped at what is left of that budget, and no new call starts once it is spent; files and citations that were not checked are listed in the comment.
+Lenz bills by checks. A review spends roughly one check per factual claim or citation it looks at, so cost follows how much factual text a PR changes, not how long the files are. Each citation to an end-of-document source costs one more check, in the same review. Per file, the defaults allow a review of 15 checks plus up to 10 more for the citations it holds, and `max-credits` caps the whole run at 100 credits. Each review is capped at what is left of that budget, and no new call starts once it is spent; files that were not checked are listed in the comment, and Lenz lists what did not fit in a review.
 
 A review's `max_checks` caps what it is billed for: Lenz charges one check per uncached factual statement and one per checked citation, and its automatic deeper research costs nothing extra. The run total stops new calls; it cannot claw back a call already made. And the action counts what Lenz reports as charged (`credits.charged`); if a response does not say, it counts one per finding.
 
@@ -214,14 +214,17 @@ Known, so you are not surprised:
 - **Context is the changed paragraph.** A claim that only makes sense with the section around it may be misread. Use `scope: full` for pages where that matters.
 - **A check Lenz cannot finish is shown, not hidden.** It appears as "Check failed" among the not-checked findings, with Lenz's reason. Lenz refunds its credit, it does not fail the job, and its paragraph is sent again on the next run.
 - **No public source is not the same as false.** Internal facts (your own product's limits, private prices) come back as "to review". `fail-on: review` will be noisy on such docs.
-- **Citation pairing is heuristic.** Sentences are split on punctuation, so an abbreviation like "e.g." can cut one short. Author-year citations (`(Smith, 2020)`) and `<sup>` markers are not resolved, and a source with no URL or DOI is listed as not checked. Long pages may come back "Not checked" when Lenz reads only part of them, and sites behind bot protection come back "Not checked" with the reason that the site blocked Lenz's reader: open those links yourself.
+- **A changed link costs its paragraphs.** The verdicts of a paragraph are cached together with the sources it cites, so editing one link sends every paragraph that cites it again, claims included. Lenz does not charge a statement it checked within the last hour, but older ones are billed again.
+- **An unreadable source is not retried.** A citation Lenz could not read (blocked site, page read only in part, page not found) keeps its verdict until the paragraph or the link changes, because a retry bills the whole paragraph again. Run once with `cache: false` to retry it. A dead link comes back as *to fix* (Unsupported, page not found).
+- **Lenz decides which citations it checks.** A review's checks cover claims and citations together; when a paragraph holds more of both than `max-checks` plus `max-citations`, Lenz picks what fits.
+- **Citation pairing is heuristic.** Sentences are split on punctuation, so an abbreviation like "e.g." can cut one short. Author-year citations (`(Smith, 2020)`) and `<sup>` markers are not resolved, and a source with no URL or DOI is named in the comment, since Lenz may not be able to find it. Long pages may come back "Not checked" when Lenz reads only part of them, and sites behind bot protection come back "Not checked" with the reason that the site blocked Lenz's reader: open those links yourself.
 - **A push issue is a log, not a to-do list.** Each push adds the findings in what it changed; a later push that fixes a claim does not tick off the earlier comment. Close the issue by hand. The issue only gets a comment when there is something to fix or review, so a clean push leaves no trace outside the job summary.
 - **The command line and the hook spend real credits.** A hook runs on every commit that touches Markdown. The command line caps a run at 30 credits by default; raise `--max-credits` on purpose.
 - **Markdown only.** Other formats (reST, AsciiDoc, MDX components) are not parsed.
 - **Fork PRs get no secrets.** GitHub does not pass `LENZ_API_KEY` to workflows triggered from forks, so the check is skipped there. Do not work around it with `pull_request_target`: that runs untrusted PR content with your secrets.
 - **Rate limits are retried, not planned for.** A 429, 500, 503 or 504 is retried up to 4 times (502 is not, as Lenz advises), waiting as long as Lenz's `Retry-After` asks (or 2, 4, 8, 16 seconds), with one idempotency key so a retry cannot start the same review twice. Lenz documents one limit that matters here, three reviews running at once per account (a 429 `review_in_flight`), and no per-plan rate limits, so many PRs at once on one account may still run out of retries. The comment then says what was not checked.
 - **The cache lives in the PR comment.** Deleting the comment, or editing a paragraph in any way, means it is checked (and charged) again. The cached data is signed with your Lenz API key, so nobody without the secret can plant "all fine" verdicts; rotating the key starts the cache afresh. Verdicts are reused for the life of the PR, so a fact that changes in the world while a PR is open keeps its first verdict until the paragraph is edited.
-- **Unofficial client.** It is built on Lenz's public REST API (`POST /review`, `GET /reviews/{id}`, and `POST /check` for citations), API version `2026-10-11`, which it sends on every request. If that API changes, this action may break until it is updated.
+- **Unofficial client.** It is built on Lenz's public REST API (`POST /review` and `GET /reviews/{id}`), API version `2026-10-11`, which it sends on every request. If that API changes, this action may break until it is updated.
 
 ## Privacy
 

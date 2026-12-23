@@ -4,6 +4,19 @@ All notable changes to this action. Versions follow [semantic versioning](https:
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-23
+
+### Changed
+- Citations to end-of-document sources are checked inside the prose review. The definitions of the sources a changed paragraph cites (footnotes, reference-style links, entries of a numbered References list, with that list's heading) are sent to `POST /review` after the paragraph, and the citation findings are read from the review. The separate `POST /check` call is gone: one call per file, and the citation is checked with the paragraph around it. Cost is unchanged, one check for a sentence's claim and one for its citation.
+- `max-citations` now adds checks for citations to a file's review (one per citation, at most 10 by default, so a review with citations may use up to 25 checks); `0` still turns citation checks off.
+- The verdict cache is per paragraph together with the sources it cites: changing a link re-checks every paragraph that cites it, claims included. A citation Lenz could not read (blocked, partly read, not found) is cached like any verdict, since retrying it would bill the whole paragraph again; set `cache: false` to retry. A check Lenz could not finish is still sent again.
+- Sources with no URL or DOI are still sent; the comment names them, since Lenz may not find them.
+- Each footnote or link definition is sent as its own paragraph. On consecutive lines Lenz read two definitions as one reference (seen live): the footnote's DOI was checked, but the link definition below it was not, and the reported URL was the wrong one. A References list stays one list under its heading.
+- The link shown for a citation is the page Lenz read.
+
+### Removed
+- The standalone citation check (`POST /check`, verifier `citation`).
+
 ## [1.3.0] - 2026-12-19
 
 ### Added
@@ -83,7 +96,9 @@ Broken: `action.yml` does not parse. Do not use.
 
 - First version: checks changed Markdown paragraphs, skips code blocks, maps findings to lines, one updatable PR comment, optional `fail-on`.
 
-[Unreleased]: https://github.com/ttsolov/lenz-docs-check/compare/v1.2.2...HEAD
+[Unreleased]: https://github.com/ttsolov/lenz-docs-check/compare/v1.4.0...HEAD
+[1.4.0]: https://github.com/ttsolov/lenz-docs-check/compare/v1.3.0...v1.4.0
+[1.3.0]: https://github.com/ttsolov/lenz-docs-check/compare/v1.2.2...v1.3.0
 [1.2.2]: https://github.com/ttsolov/lenz-docs-check/compare/v1.2.1...v1.2.2
 [1.2.1]: https://github.com/ttsolov/lenz-docs-check/compare/v1.2.0...v1.2.1
 [1.2.0]: https://github.com/ttsolov/lenz-docs-check/compare/v1.1.0...v1.2.0

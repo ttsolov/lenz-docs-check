@@ -390,16 +390,6 @@ class Citation:
     source: Source
     quotes: list[str] = field(default_factory=list)
 
-    def item(self) -> dict:
-        item: dict = {"statement": self.statement[:2000]}
-        if self.source.url:
-            item["url"] = self.source.url
-        else:
-            item["doi"] = self.source.doi
-        if self.quotes:
-            item["quotes"] = self.quotes[:3]
-        return item
-
 
 def find_citations(path: str, content: str, changed: set[int] | None) -> tuple[list[Citation], set[int], list[str]]:
     """Sentences in changed paragraphs that cite a source defined elsewhere in
@@ -446,6 +436,48 @@ def find_citations(path: str, content: str, changed: set[int] | None) -> tuple[l
                         seen.add(sig)
                         out.append(Citation(path, line, statement, src, quotes))
     return out, skip, no_link
+
+
+def cited_keys(lines: list[str], block: list[int], sources: dict[str, Source]) -> set[str]:
+    """Keys of the end-of-document sources that a paragraph cites."""
+    if not sources:
+        return set()
+    text = " ".join(lines[i] for i in block)
+    return {k for m in CITE_MARK.finditer(text) for k in _keys(m) if k in sources}
+
+
+def citation_count(lines: list[str], block: list[int], sources: dict[str, Source]) -> int:
+    """How many citations to end-of-document sources a paragraph makes; Lenz
+    checks each occurrence, so `[1]` cited by two sentences counts twice."""
+    text = " ".join(lines[i] for i in block)
+    return sum(k in sources for m in CITE_MARK.finditer(text) for k in _keys(m)) if sources else 0
+
+
+def reference_blocks(lines: list[str], sources: dict[str, Source], keys: set[str]) -> list[list[int]]:
+    """The definitions of `keys` as blocks of 0-based line indexes, in document
+    order, so Lenz can read `[^1]: https://...` or `1. Title. https://...` as the
+    source a marker names. Entries under a References heading stay together under
+    it, as a list; every footnote or link definition gets a block of its own,
+    since Lenz reads definitions on consecutive lines as one reference."""
+    blocks: list[list[int]] = []
+    headings: dict[int, list[int]] = {}  # heading line -> its block
+    for key in sorted(keys, key=lambda k: sources[k].lines[0]):
+        own = [n - 1 for n in sources[key].lines]
+        heading = None
+        for j in range(own[0] - 1, -1, -1):
+            h = HEADING.match(lines[j])
+            if h:
+                if h.group(2).strip().strip("*_:").strip().lower() in SOURCE_HEADINGS:
+                    heading = j
+                break
+        if heading is None:
+            blocks.append(own)
+        elif heading in headings:
+            headings[heading] += own
+        else:
+            headings[heading] = [heading] + own
+            blocks.append(headings[heading])
+    return blocks
 
 
 # --------------------------------------------------------------------------- Lenz
@@ -554,31 +586,6 @@ def review(text: str, key: str, max_checks: int, timeout: int, sources: list[dic
         body["supplied_sources"] = sources
     job = lenz("POST", "/review", key, body)
     return _wait(job, "review", "/reviews", key, timeout)
-
-
-def check_citations(cites: list[Citation], key: str, timeout: int) -> tuple[list[tuple[Citation, dict]], int]:
-    """Ask the citation verifier whether each source supports its sentence.
-
-    `POST /check` takes up to 20 items per call and costs one check per
-    citation it reads. Findings come back in item order with a 0-based `index`.
-    """
-    pairs: list[tuple[Citation, dict]] = []
-    charged = 0
-    for n in range(0, len(cites), 20):
-        batch = cites[n : n + 20]
-        body = {"verifier": "citation", "items": [c.item() for c in batch]}
-        job = lenz("POST", "/check", key, body)
-        res = _wait(job, "check", "/checks", key, timeout)
-        reported = credits_of(res)
-        charged += len(batch) if reported is None else reported
-        findings = [f for f in res.get("findings") or [] if isinstance(f, dict)]
-        by_index = {f.get("index"): f for f in findings if isinstance(f.get("index"), int)}
-        for i, c in enumerate(batch):
-            f = by_index.get(i) or (findings[i] if i < len(findings) and "index" not in findings[i] else None)
-            if f is None:
-                f = {"verdict": "Not checked", "rationale": "Lenz returned no finding for this citation."}
-            pairs.append((c, f))
-    return pairs, charged
 
 
 def credits_of(result: dict) -> int | None:
@@ -811,7 +818,9 @@ def findings_of(result: dict) -> list[dict]:
     return out
 
 
-def rows_from(result: dict, ex: Excerpt) -> list[Row]:
+def rows_from(result: dict, ex: Excerpt, labels: dict[str, str] | None = None) -> list[Row]:
+    """Rows for the findings of a review. `labels` maps a source URL (or
+    https://doi.org/ link) to the marker the document uses for it, like [^1]."""
     rows = []
     for f in findings_of(result):
         pos = (f.get("positions") or [{}])[0]
@@ -826,44 +835,36 @@ def rows_from(result: dict, ex: Excerpt) -> list[Row]:
         rationale = (f.get("rationale") or f.get("reason") or "").strip()
         if failure:
             rationale = failure
-        elif f.get("verifier") == "citation":
-            rationale = with_reason(rationale, citation_reason(f))
+        suggestion = (sug.get("rewrite") or "").strip() if isinstance(sug, dict) else str(sug).strip()
+        source = ""
+        if f.get("verifier") == "citation":
+            detail = f.get("citation") if isinstance(f.get("citation"), dict) else {}
+            cited = detail.get("cited") if isinstance(detail.get("cited"), dict) else {}
+            if not failure:
+                rationale = with_reason(rationale or (detail.get("hint") or "").strip(), citation_reason(f))
+            read = detail.get("source") if isinstance(detail.get("source"), dict) else {}
+            doi_link = f"https://doi.org/{cited['doi']}" if cited.get("doi") else ""
+            # The page Lenz read, when it is one of ours; else what it says the sentence cites.
+            target = next((u for u in (read.get("url"), doi_link, cited.get("url")) if u and u in (labels or {})),
+                          "") or read.get("url") or doi_link or cited.get("url") or ""
+            if target:
+                source = f"[{(labels or {}).get(target) or 'source'}]({target})"
+            statement = _plain(statement)
+            # What the source says, where it does not back the sentence.
+            suggestion = (detail.get("snippet") or "").strip() if triage_of(f) != "ok" else ""
         rows.append(
             Row(
                 path=ex.path,
                 line=ex.line_at(start),
                 triage=triage_of(f),
-                verdict=f.get("verdict") or f.get("finding_label") or ("Check failed" if failure else ""),
+                verdict=f.get("verdict") or f.get("finding_label")
+                or ("Check failed" if failure else "Not checked" if f.get("verifier") == "citation" else ""),
                 confidence=f.get("confidence") or "",
                 statement=statement,
                 rationale=rationale,
-                suggestion=(sug.get("rewrite") or "").strip() if isinstance(sug, dict) else str(sug).strip(),
+                suggestion=suggestion,
                 url=f.get("lenz_url") or f.get("url") or f.get("verification_url") or fact.get("url") or "",
-                failed=bool(failure),
-            )
-        )
-    return rows
-
-
-def citation_rows(pairs: list[tuple[Citation, dict]]) -> list[Row]:
-    rows = []
-    for c, f in pairs:
-        detail = f.get("citation") if isinstance(f.get("citation"), dict) else {}
-        failure = failure_of(f)
-        rationale = failure or with_reason((f.get("rationale") or detail.get("hint") or "").strip(), citation_reason(f))
-        target = c.source.url or f"https://doi.org/{c.source.doi}"
-        rows.append(
-            Row(
-                path=c.path,
-                line=c.line,
-                triage=triage_of(f),
-                verdict=f.get("verdict") or f.get("finding_label") or ("Check failed" if failure else "Not checked"),
-                confidence=f.get("confidence") or "",
-                statement=c.statement,
-                rationale=rationale,
-                suggestion=(detail.get("snippet") or "").strip() if triage_of(f) != "ok" else "",
-                url=f.get("lenz_url") or f.get("url") or "",
-                source=f"[{c.source.label}]({target})",
+                source=source,
                 failed=bool(failure),
             )
         )
@@ -1214,9 +1215,8 @@ def check_targets(targets: list[Target], cfg: Settings, old_cache: dict) -> Outc
     out = Outcome()
     rows, notes, alerts, new_cache = out.rows, out.notes, out.alerts, out.cache
     key, max_checks, max_citations, max_credits = cfg.key, cfg.max_checks, cfg.max_citations, cfg.max_credits
-    sources = cfg.sources
     # Verdicts depend on the sources Lenz was given, so a change to them is a cache miss.
-    salt = hashlib.sha256(json.dumps(sources, sort_keys=True).encode()).hexdigest()[:16] if sources else ""
+    salt = hashlib.sha256(json.dumps(cfg.sources, sort_keys=True).encode()).hexdigest()[:16] if cfg.sources else ""
     stopped = ""  # why no more calls are made this run
     not_reached: list[str] = []
 
@@ -1248,101 +1248,89 @@ def check_targets(targets: list[Target], cfg: Settings, old_cache: dict) -> Outc
         hidden = {i for i, line in enumerate(lines) if cfg.skip_lines.search(line)} if cfg.skip_lines else set()
         if hidden and changed is not None:
             changed = {n for n in changed if n - 1 not in hidden}
-        cites: list[Citation] = []
+        # End-of-document sources (footnotes, link definitions, a References list) are
+        # sent with the paragraphs that cite them, and Lenz's review checks the citations.
+        sources: dict[str, Source] = {}
         skip: set[int] = set()
+        changed_keys: set[str] = set()
         if max_citations > 0:
-            cites, skip, no_link = find_citations(path, content, changed)
-            cites = [c for c in cites if c.line - 1 not in hidden]
+            sources, skip = find_sources(lines)
+            changed_keys = {k for k, src in sources.items()
+                            if changed is not None and any(n in changed for n in src.lines)}
+            _, _, no_link = find_citations(path, content, changed)
             if no_link:
-                notes.append(f"`{path}`: cited without a URL or DOI, so not checked: {', '.join(no_link[:10])}.")
-            if len(cites) > max_citations:
-                warn(f"{path}: {len(cites)} citations to check; checking the first {max_citations} (max-citations).")
-                notes.append(f"`{path}`: {len(cites) - max_citations} more citations not checked (max-citations: {max_citations}).")
-                cites = cites[:max_citations]
+                notes.append(f"`{path}`: cited without a URL or DOI, so Lenz may not be able to check: "
+                             f"{', '.join(no_link[:10])}.")
 
         fresh: list[tuple[list[int], str]] = []
+        fresh_keys: set[str] = set()
         reused = 0
-        for b in visible_blocks(lines, selected_blocks(lines, changed, skip), hidden):
-            h = cache_key("p", "\n".join(lines[i] for i in b), salt)
+        for b in visible_blocks(lines, paragraphs(lines, skip), hidden):
+            keys = cited_keys(lines, b, sources)
+            if not (changed is None or any(i + 1 in changed for i in b) or keys & changed_keys):
+                continue
+            # A paragraph's verdicts also depend on the sources it cites: a changed link re-checks it.
+            defs = "\0".join(sources[k].text for k in sorted(keys))
+            h = cache_key("p", "\n".join(lines[i] for i in b) + ("\0" + defs if defs else ""), salt)
             if h in old_cache:
                 new_cache[h] = old_cache[h]
                 rows += [row_from_cache(path, d, b[0] + 1) for d in old_cache[h]]
                 reused += 1
             else:
                 fresh.append((b, h))
-        fresh_cites: list[tuple[Citation, str]] = []
-        for c in cites:
-            h = cache_key("c", f"{c.statement}\0{c.source.url or c.source.doi}", "")
-            if h in old_cache:
-                new_cache[h] = old_cache[h]
-                rows += [row_from_cache(path, d, c.line) for d in old_cache[h]]
-                reused += 1
-            else:
-                fresh_cites.append((c, h))
+                fresh_keys |= keys
         if reused:
-            print(f"{path}: {reused} paragraph(s) or citation(s) unchanged since the last run, verdicts reused.")
+            print(f"{path}: {reused} paragraph(s) unchanged since the last run, verdicts reused.")
 
         ex = excerpt_of(path, lines, [b for b, _ in fresh])
-        if len(ex.text) >= 40:
-            left = room()
-            if left is not None and left <= 0:
-                stopped = f"max-credits ({max_credits}) reached"
-                not_reached.append(path)
-                continue
-            cap = max_checks if left is None else min(max_checks, left)
-            print(f"{path}: sending {len(ex.text)} characters to Lenz (max {cap} checks)…")
-            try:
-                result = review(ex.text, key, cap, cfg.timeout, sources)
-            except LenzError as e:
-                failed(e, path)
-                continue
-            found = rows_from(result, ex)
-            reported = credits_of(result)
-            out.checks += len(found) if reported is None else reported
-            print(f"{path}: Lenz review {result.get('review_id')}: {len(found)} claims checked.")
-            if result.get("status") == "completed":
-                if not found:
-                    # Most likely a response format this version does not know; field names help a bug report.
-                    warn(f"Lenz returned no claims for {path}. Response shape: {describe_shape(result)}")
-                for _, h in fresh:
-                    new_cache[h] = []
-                retry: set[str] = set()  # paragraphs with a failed check are sent again next run
-                for r in found:
-                    b, h = _block_for(r, fresh, lines)
-                    new_cache[h].append(row_to_cache(r, b[0] + 1))
-                    if r.failed:
-                        retry.add(h)
-                for h in retry:
-                    new_cache.pop(h, None)
-            else:
-                out.incomplete = True
-                notes.append(f"`{path}`: the Lenz review ended as `{result.get('status')}`; not every claim was checked. "
-                             "Lenz refunds the checks it could not finish.")
-            rows += found
-        elif not fresh_cites and not reused:
-            print(f"{path}: nothing checkable changed, skipped.")
+        if len(ex.text) < 40:
+            if not reused:
+                print(f"{path}: nothing checkable changed, skipped.")
             continue
-
-        if fresh_cites:
-            left = room()
-            if left is not None and len(fresh_cites) > left:
-                dropped = len(fresh_cites) - max(left, 0)
-                notes.append(f"`{path}`: {dropped} citation(s) not checked (max-credits: {max_credits}).")
-                fresh_cites = fresh_cites[: max(left, 0)]
-            if not fresh_cites:
-                continue
-            print(f"{path}: checking {len(fresh_cites)} citation(s) to sources at the end of the document…")
-            try:
-                pairs, charged = check_citations([c for c, _ in fresh_cites], key, cfg.timeout)
-            except LenzError as e:  # the prose review already ran: report it rather than lose it
-                failed(e, path)
-                continue
-            out.checks += charged
-            new_rows = citation_rows(pairs)
-            rows += new_rows
-            for (c, h), r in zip(fresh_cites, new_rows):
-                if r.triage != "not_checked":  # an unreadable page may read fine next time
-                    new_cache[h] = [row_to_cache(r, c.line)]
+        citing = 0
+        if fresh_keys:
+            citing = min(sum(citation_count(lines, b, sources) for b, _ in fresh), max_citations)
+            ex = excerpt_of(path, lines, [b for b, _ in fresh] + reference_blocks(lines, sources, fresh_keys))
+        left = room()
+        if left is not None and left <= 0:
+            stopped = f"max-credits ({max_credits}) reached"
+            not_reached.append(path)
+            continue
+        cap = max_checks + citing if left is None else min(max_checks + citing, left)
+        with_sources = f", with {len(fresh_keys)} cited source(s)" if fresh_keys else ""
+        print(f"{path}: sending {len(ex.text)} characters to Lenz{with_sources} (max {cap} checks)…")
+        try:
+            result = review(ex.text, key, cap, cfg.timeout, cfg.sources)
+        except LenzError as e:
+            failed(e, path)
+            continue
+        labels = {(src.url or f"https://doi.org/{src.doi}"): src.label for src in sources.values() if src.url or src.doi}
+        found = rows_from(result, ex, labels)
+        reported = credits_of(result)
+        out.checks += len(found) if reported is None else reported
+        print(f"{path}: Lenz review {result.get('review_id')}: {len(found)} claims and citations checked.")
+        if result.get("status") == "completed":
+            if not found:
+                # Most likely a response format this version does not know; field names help a bug report.
+                warn(f"Lenz returned no claims for {path}. Response shape: {describe_shape(result)}")
+            for _, h in fresh:
+                new_cache[h] = []
+            # Paragraphs with a check Lenz could not finish (and refunded) are sent again next run.
+            # A source Lenz could not read is cached like any verdict: retrying it would re-bill
+            # the whole paragraph, and a blocked site rarely opens up. `cache: false` retries it.
+            retry: set[str] = set()
+            for r in found:
+                b, h = _block_for(r, fresh, lines)
+                new_cache[h].append(row_to_cache(r, b[0] + 1))
+                if r.failed:
+                    retry.add(h)
+            for h in retry:
+                new_cache.pop(h, None)
+        else:
+            out.incomplete = True
+            notes.append(f"`{path}`: the Lenz review ended as `{result.get('status')}`; not every claim was checked. "
+                         "Lenz refunds the checks it could not finish.")
+        rows += found
 
     if not_reached:
         notes.append(f"Not checked because {stopped}: {', '.join(f'`{p}`' for p in not_reached)}.")
@@ -1563,7 +1551,7 @@ def cli(argv: list[str]) -> int:
     ap.add_argument("--skip-lines", default="", metavar="REGEX", help="lines matching REGEX are never sent; a change only to them checks nothing")
     ap.add_argument("--fail-on", choices=("none", "fix", "review"), default="none", help="exit 1 on a finding to fix, or to fix or review (default: none)")
     ap.add_argument("--max-checks", type=int, default=15, help="most Lenz checks per file (default: %(default)s)")
-    ap.add_argument("--max-citations", type=int, default=10, help="most end-of-document citations checked per file, 0 for none (default: %(default)s)")
+    ap.add_argument("--max-citations", type=int, default=10, help="extra checks per file for citations to end-of-document sources, 0 for none (default: %(default)s)")
     ap.add_argument("--max-credits", type=int, default=30, help="most credits this run may spend, 0 for no cap (default: %(default)s)")
     ap.add_argument("--sources", default="", help="globs of files sent to Lenz as supplied sources, read from --diff REF (or HEAD)")
     ap.add_argument("--timeout", type=int, default=600, help="seconds to wait for each review (default: %(default)s)")

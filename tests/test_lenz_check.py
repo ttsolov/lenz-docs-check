@@ -108,6 +108,23 @@ class FakeLenz(BaseHTTPRequestHandler):
             return
         assert self.headers["X-Lenz-API-Version"] == "2026-10-11"
         text = FakeLenz.sent[-1]["text"]
+        if "[^py]:" in text:  # sources sent along: Lenz checks the citations in the same review
+            py, eiffel = text.index("Python was first"), text.index("The Eiffel Tower")
+            self._json(200, {"review_id": "r1", "status": "completed", "credits": {"charged": 3}, "findings": [
+                {"verifier": "fact", "statement": "Python was first released in 1995 by Guido van Rossum.",
+                 "verdict": "Inaccurate", "confidence": "high", "triage": "fix",
+                 "positions": [{"start": py, "end": py + 20, "text": "Python was first"}]},
+                {"verifier": "citation", "statement": "Python was first released in 1995 by Guido van Rossum.[^py]",
+                 "verdict": "Contradicted", "confidence": None, "triage": "fix", "rationale": "The source says 1991.",
+                 "positions": [{"start": py, "end": py + 20, "text": None}],
+                 "citation": {"cited": {"url": "https://en.wikipedia.org/wiki/Python_(programming_language)"},
+                              "snippet": "first released it in 1991"}},
+                {"verifier": "citation", "statement": "The Eiffel Tower was completed in 1889 for the World's Fair [1].",
+                 "verdict": "Supported", "triage": "ok", "rationale": "The source says so.",
+                 "positions": [{"start": eiffel, "end": eiffel + 10, "text": None}],
+                 "citation": {"cited": {"url": "https://en.wikipedia.org/wiki/Eiffel_Tower"}, "snippet": "1889"}},
+            ]})
+            return
         if "4,000" not in text:
             self._json(200, {"review_id": "r1", "status": "completed", "credits": {"charged": 1},
                              "findings": [{"verifier": "fact", "statement": "Python was first released in 1995.",
@@ -297,15 +314,31 @@ def test_find_citations_pairs_changed_sentences_with_their_sources():
         (7, "[moon]", "See the official page for more about the Moon and its orbit."),
     ]
     assert no_link == ["[2]"]
-    assert cites[0].item() == {
-        "statement": "Python was first released in 1995 by Guido van Rossum.",
-        "url": "https://en.wikipedia.org/wiki/Python_(programming_language)",
-    }
-    assert cites[2].item()["doi"] == "10.1038/nature12373"
-    # the reference list is not sent to the prose review, the cited sentences are
+    assert cites[0].source.url == "https://en.wikipedia.org/wiki/Python_(programming_language)"
+    assert cites[2].source.doi == "10.1038/nature12373"
+    # the reference list is not a paragraph of prose: it goes to Lenz only as the sources of what cites it
     text = lc.build_excerpt("h.md", CITED, None, skip).text
     assert "Eiffel Tower, https" not in text and "[^py]:" not in text
     assert "Python was first released" in text
+
+
+def test_reference_block_holds_the_cited_definitions_under_their_heading():
+    lines = CITED.splitlines()
+    sources, skip = lc.find_sources(lines)
+    block = [b for b in lc.paragraphs(lines, skip) if "Python" in lines[b[0]]][0]
+    keys = lc.cited_keys(lines, block, sources)
+    assert keys == {"^py", "1", "2", "3", "moon"}
+    assert lc.cited_keys(lines, [2], sources) == {"1"}  # "Intro paragraph that did not change [1]."
+    ref = lc.reference_blocks(lines, sources, {"^py", "1", "3"})
+    assert [[lines[i] for i in b] for b in ref] == [
+        ["[^py]: Python history, https://en.wikipedia.org/wiki/Python_(programming_language)."],
+        ["## References",
+         "1. Eiffel Tower, https://en.wikipedia.org/wiki/Eiffel_Tower",
+         "3. A paper,",
+         "   https://doi.org/10.1038/nature12373"],
+    ]
+    assert [[lines[i] for i in b] for b in lc.reference_blocks(lines, sources, {"1"})] == [[
+        "## References", "1. Eiffel Tower, https://en.wikipedia.org/wiki/Eiffel_Tower"]]
 
 
 def test_changed_source_rechecks_every_sentence_that_cites_it():
@@ -318,13 +351,21 @@ def test_no_reference_apparatus_means_no_citations():
     assert lc.find_citations("p.md", DOC, None) == ([], set(), [])
 
 
+def cite_rows(*findings):
+    ex = lc.build_excerpt("a.md", "A sentence that cites a source [1].", None)
+    return lc.rows_from({"findings": [
+        {"verifier": "citation", "statement": "A sentence that cites a source [1].",
+         "positions": [{"start": 0, "end": 10, "text": None}],
+         "citation": {"cited": {"url": "https://x"}, **f.pop("citation", {})}, **f}
+        for f in findings
+    ]}, ex, {"https://x": "[1]"})
+
+
 def test_citation_verdicts_triage():
-    rows = lc.citation_rows([
-        (lc.Citation("a.md", 1, "s", lc.Source("[1]", "", [9], url="https://x")), {"verdict": v})
-        for v in ("Supported", "Partly supported", "Contradicted", "Unsupported", "Not checked")
-    ])
+    rows = cite_rows(*({"verdict": v} for v in ("Supported", "Partly supported", "Contradicted", "Unsupported", "Not checked")))
     assert [r.triage for r in rows] == ["ok", "review", "fix", "fix", "not_checked"]
     assert rows[0].source == "[[1]](https://x)"
+    assert rows[0].statement == "A sentence that cites a source." and rows[0].line == 1
     rows[4].rationale = "The page could not be read (bot blocked)."
     assert "Why: The page could not be read (bot blocked)." in lc.render(rows, files=1, checks=5)
 
@@ -363,32 +404,29 @@ def test_end_to_end_checks_citations_to_end_of_document_sources(tmp_path, monkey
     code = lc.main()
     server.shutdown()
 
-    check = FakeLenz.checks[-1]
-    assert check["verifier"] == "citation"
-    assert [i.get("url") or i.get("doi") for i in check["items"]] == [
-        "https://en.wikipedia.org/wiki/Python_(programming_language)",
-        "https://en.wikipedia.org/wiki/Eiffel_Tower",
-        "10.1038/nature12373",
-    ]  # capped at max-citations: 3
-    assert "Eiffel Tower, https" not in FakeLenz.sent[-1]["text"]
+    assert FakeLenz.checks == []  # no separate /check: the review checks the citations
+    text = FakeLenz.sent[-1]["text"]
+    # the changed paragraph, then the definitions of the sources it cites, under their heading
+    assert text.index("Python was first released") < text.index("[^py]: Python history") < text.index("## References")
+    assert "1. Eiffel Tower, https" in text and "https://doi.org/10.1038/nature12373" in text
+    assert "Intro paragraph" not in text  # unchanged, even though it cites [1] too
+    assert FakeLenz.sent[-1]["max_checks"] == 15 + 3  # max-citations: 3 added for the 5 cited sources
     out = summary.read_text()
     assert "Cites [[^py]](https://en.wikipedia.org/wiki/Python_(programming_language))" in out
     assert "**Source says:** first released it in 1991" in out
     assert "`h.md:5`" in out
-    assert "1 more citations not checked (max-citations: 3)" in out
-    assert "cited without a URL or DOI, so not checked: [2]" in out
+    assert "cited without a URL or DOI, so Lenz may not be able to check: [2]" in out
     assert code == 1  # the contradicted citation is a fix
 
 
 def test_citation_reasons_are_spelled_out():
     src = lc.Source("[1]", "", [9], url="https://x")
-    rows = lc.citation_rows([
-        (lc.Citation("a.md", 1, "s", src), {"verdict": "Not checked", "citation": {"reason": "blocked"}}),
-        (lc.Citation("a.md", 2, "s", src), {"verdict": "Not checked", "citation": {"reason": "no_text"}}),
-        (lc.Citation("a.md", 3, "s", src), {"verdict": "Unsupported", "rationale": "Not there.",
-                                            "citation": {"reason": "quote_not_in_source"}}),
-        (lc.Citation("a.md", 4, "s", src), {"verdict": "Not checked", "citation": {"reason": "brand_new_reason"}}),
-    ])
+    rows = cite_rows(
+        {"verdict": "Not checked", "citation": {"reason": "blocked"}},
+        {"verdict": "Not checked", "citation": {"reason": "no_text"}},
+        {"verdict": "Unsupported", "rationale": "Not there.", "citation": {"reason": "quote_not_in_source"}},
+        {"verdict": "Not checked", "citation": {"reason": "brand_new_reason"}},
+    )
     assert rows[0].triage == "not_checked" and "blocked Lenz's reader" in rows[0].rationale
     assert "no readable text" in rows[1].rationale
     assert rows[2].rationale == "Not there. (the quoted words are not in the source)"
@@ -404,6 +442,174 @@ def test_failed_checks_are_not_checked_and_say_the_credit_was_refunded():
     assert rows[0].triage == "not_checked" and rows[0].failed
     assert rows[0].verdict == "Check failed"
     assert "refunded" in rows[0].rationale and "research providers were unavailable" in rows[0].rationale
-    pairs = [(lc.Citation("a.md", 1, "s", lc.Source("[1]", "", [9], url="https://x")),
-              {"status": "failed", "failure": {"code": "internal"}})]
-    assert lc.citation_rows(pairs)[0].failed
+    row = cite_rows({"status": "failed", "failure": {"code": "internal"}})[0]
+    assert row.failed and row.verdict == "Check failed" and "refunded" in row.rationale
+
+
+# ------------------------------------------------------------------ citations through /review
+
+
+def fake_review(sent, findings=lambda text: []):
+    def review(text, key, max_checks, timeout, sources=None):
+        sent.append({"text": text, "max_checks": max_checks})
+        return {"review_id": f"r{len(sent)}", "status": "completed", "credits": {"charged": 1},
+                "findings": findings(text)}
+    return review
+
+
+def test_a_changed_link_resends_every_paragraph_that_cites_it(monkeypatch):
+    sent = []
+    monkeypatch.setattr(lc, "review", fake_review(sent))
+    line = CITED.splitlines().index("1. Eiffel Tower, https://en.wikipedia.org/wiki/Eiffel_Tower") + 1
+    lc.check_targets([lc.Target("h.md", CITED, {line})], lc.Settings(key="k"), {})
+    text = sent[0]["text"]
+    assert "Intro paragraph that did not change [1]." in text and "The Eiffel Tower" in text
+    assert "## References\n1. Eiffel Tower, https" in text
+    assert "A printed book" in text  # [2-3] in the same paragraph cites it
+
+
+def test_a_source_definition_is_part_of_the_cache_key(monkeypatch):
+    sent = []
+    cite = lambda text: [{"verifier": "citation", "statement": "Intro paragraph that did not change [1].",
+                          "verdict": "Supported", "triage": "ok",
+                          "positions": [{"start": text.index("Intro"), "end": text.index("Intro") + 5}],
+                          "citation": {"cited": {"url": "https://en.wikipedia.org/wiki/Eiffel_Tower"}}}]
+    monkeypatch.setattr(lc, "review", fake_review(sent, cite))
+    cfg = lc.Settings(key="k")
+    first = lc.check_targets([lc.Target("h.md", CITED, None)], cfg, {})
+    assert len(sent) == 1 and first.rows[0].source == "[[1]](https://en.wikipedia.org/wiki/Eiffel_Tower)"
+    again = lc.check_targets([lc.Target("h.md", CITED, None)], cfg, first.cache)
+    assert len(sent) == 1 and again.rows[0].cached  # nothing changed: nothing sent
+    moved = CITED.replace("wiki/Eiffel_Tower", "wiki/Tour_Eiffel")
+    lc.check_targets([lc.Target("h.md", moved, None)], cfg, first.cache)
+    assert len(sent) == 2  # the link moved: the paragraphs citing [1] go again
+
+
+def test_an_unreadable_source_is_cached_so_its_paragraph_is_not_billed_again(monkeypatch):
+    sent = []
+    blocked = lambda text: [{"verifier": "citation", "statement": "Intro paragraph that did not change [1].",
+                             "verdict": "Not checked", "positions": [{"start": text.index("Intro"), "end": text.index("Intro") + 5}],
+                             "citation": {"cited": {"url": "https://en.wikipedia.org/wiki/Eiffel_Tower"},
+                                          "reason": "blocked"}}]
+    monkeypatch.setattr(lc, "review", fake_review(sent, blocked))
+    cfg = lc.Settings(key="k")
+    out = lc.check_targets([lc.Target("h.md", CITED, None)], cfg, {})
+    assert out.rows[0].triage == "not_checked" and "blocked" in out.rows[0].rationale
+    assert out.rows[0].line == 3 and len(out.cache) == 3
+    again = lc.check_targets([lc.Target("h.md", CITED, None)], cfg, out.cache)
+    assert len(sent) == 1 and "blocked" in again.rows[0].rationale
+
+
+def test_a_failed_citation_check_is_sent_again(monkeypatch):
+    sent = []
+    failed = lambda text: [{"verifier": "citation", "statement": "Intro paragraph that did not change [1].",
+                            "status": "failed", "failure": {"code": "upstream_unavailable"},
+                            "positions": [{"start": text.index("Intro"), "end": text.index("Intro") + 5}],
+                            "citation": {"cited": {"url": "https://en.wikipedia.org/wiki/Eiffel_Tower"}}}]
+    monkeypatch.setattr(lc, "review", fake_review(sent, failed))
+    out = lc.check_targets([lc.Target("h.md", CITED, None)], lc.Settings(key="k"), {})
+    assert out.rows[0].failed and len(out.cache) == 2
+
+
+SHARED = """# Shared source
+
+The Eiffel Tower was completed in 1889 [1].
+
+It is about 330 metres tall [1]. It was built for the 1889 World's Fair [1].
+
+A paragraph with no citation at all, long enough to be checked.
+
+## References
+
+1. Eiffel Tower. https://en.wikipedia.org/wiki/Eiffel_Tower
+2. Never cited. https://example.com/unused
+"""
+
+
+def test_paragraphs_sharing_a_source_send_its_definition_once(monkeypatch):
+    sent = []
+    monkeypatch.setattr(lc, "review", fake_review(sent))
+    lc.check_targets([lc.Target("s.md", SHARED, None)], lc.Settings(key="k"), {})
+    text = sent[0]["text"]
+    assert text.count("1. Eiffel Tower. https") == 1 and text.count("## References") == 1
+    assert "Never cited" not in text and "example.com/unused" not in text  # a source nobody cites is not sent
+    assert text.endswith("## References\n1. Eiffel Tower. https://en.wikipedia.org/wiki/Eiffel_Tower")
+    assert sent[0]["max_checks"] == 15 + 3  # [1] is cited three times, each checked
+
+
+def test_only_the_changed_paragraph_and_the_sources_it_cites_are_sent(monkeypatch):
+    sent = []
+    monkeypatch.setattr(lc, "review", fake_review(sent))
+    line = SHARED.splitlines().index("It is about 330 metres tall [1]. It was built for the 1889 World's Fair [1].") + 1
+    lc.check_targets([lc.Target("s.md", SHARED, {line})], lc.Settings(key="k"), {})
+    text = sent[0]["text"]
+    assert text.startswith("It is about 330 metres tall") and "completed in 1889" not in text
+    assert "no citation at all" not in text and "1. Eiffel Tower" in text
+
+
+def test_a_changed_source_nobody_cites_checks_nothing(monkeypatch):
+    sent = []
+    monkeypatch.setattr(lc, "review", fake_review(sent))
+    line = SHARED.splitlines().index("2. Never cited. https://example.com/unused") + 1
+    out = lc.check_targets([lc.Target("s.md", SHARED, {line})], lc.Settings(key="k"), {})
+    assert sent == [] and out.rows == []
+
+
+def test_unsupported_and_contradicted_citations_show_what_the_source_says(monkeypatch):
+    sent = []
+    def two(text):
+        a, b = text.index("It is about"), text.index("It was built")
+        return [
+            {"verifier": "citation", "statement": "It is about 330 metres tall [1].", "verdict": "Unsupported",
+             "triage": "fix", "rationale": "The page gives no height.", "positions": [{"start": a, "end": a + 5}],
+             "citation": {"cited": {"url": "https://en.wikipedia.org/wiki/Eiffel_Tower"}, "snippet": "",
+                          "reason": "claim_not_in_source"}},
+            {"verifier": "citation", "statement": "It was built for the 1889 World's Fair [1].", "verdict": "Contradicted",
+             "triage": "fix", "rationale": "The source says 1900.", "positions": [{"start": b, "end": b + 5}],
+             "citation": {"cited": {"url": "https://en.wikipedia.org/wiki/Eiffel_Tower"}, "snippet": "for the 1900 fair"}},
+        ]
+    monkeypatch.setattr(lc, "review", fake_review(sent, two))
+    out = lc.check_targets([lc.Target("s.md", SHARED, None)], lc.Settings(key="k"), {})
+    assert [(r.line, r.triage, r.verdict) for r in out.rows] == [(5, "fix", "Unsupported"), (5, "fix", "Contradicted")]
+    assert all(r.source == "[[1]](https://en.wikipedia.org/wiki/Eiffel_Tower)" for r in out.rows)
+    body = lc.render(out.rows, files=1, checks=2)
+    assert "**Source says:** for the 1900 fair" in body and "The page gives no height." in body
+    assert out.fixes == 2
+
+
+def test_max_citations_zero_sends_no_sources(monkeypatch):
+    sent = []
+    monkeypatch.setattr(lc, "review", fake_review(sent))
+    lc.check_targets([lc.Target("h.md", CITED, None)], lc.Settings(key="k", max_citations=0), {})
+    assert all(s["max_checks"] == 15 for s in sent)
+    assert "[^py]:" not in sent[0]["text"].split("[moon]")[0]  # only as prose, never appended as sources
+
+
+def test_each_footnote_and_link_definition_is_its_own_block():
+    # Lenz reads definitions on consecutive lines as one reference (seen live on 2026-12-23).
+    lines = CITED.splitlines()
+    sources, _ = lc.find_sources(lines)
+    ex = lc.excerpt_of("h.md", lines, lc.reference_blocks(lines, sources, {"^py", "moon"}))
+    assert ex.text == ("[^py]: Python history, https://en.wikipedia.org/wiki/Python_(programming_language).\n\n"
+                       "[moon]: https://en.wikipedia.org/wiki/Moon \"Moon\"")
+
+
+def test_the_link_shown_is_the_source_lenz_read():
+    # Live on 2026-12-23 Lenz glued "[moon]: url" onto the footnote above it and reported that url as
+    # cited, while it read the DOI. The row must link the DOI, under the document's own marker.
+    ex = lc.build_excerpt("a.md", "Nanodiamonds measure temperature inside living cells.[^nv]", None)
+    rows = lc.rows_from({"findings": [{
+        "verifier": "citation", "verdict": "Supported", "triage": "ok",
+        "statement": "Nanodiamonds measure temperature inside living cells.[^nv]",
+        "positions": [{"start": 0, "end": 10, "text": None}],
+        "citation": {"cited": {"url": "https://en.wikipedia.org/wiki/Moon", "doi": "10.1038/nature12373"},
+                     "source": {"url": "https://doi.org/10.1038/nature12373", "read": "full"}},
+    }]}, ex, {"https://doi.org/10.1038/nature12373": "[^nv]", "https://en.wikipedia.org/wiki/Moon": "[moon]"})
+    assert rows[0].source == "[[^nv]](https://doi.org/10.1038/nature12373)"
+
+
+def test_a_dead_link_is_a_fix_with_its_reason():
+    # Live on 2026-12-23: a 404 came back as Unsupported, triage fix, no rationale, reason page_not_found.
+    rows = cite_rows({"verdict": "Unsupported", "triage": "fix", "rationale": None,
+                      "citation": {"reason": "page_not_found", "snippet": "", "source": {"read": "not_found"}}})
+    assert rows[0].triage == "fix" and rows[0].rationale == "The page was not found."

@@ -31,7 +31,7 @@ inputs:
     description: Most files checked per run.
     default: "10"
   max-citations:
-    description: Most citations to end-of-document sources (footnotes, reference links, a numbered References list) checked per file, one check each. 0 turns it off.
+    description: Extra review checks per file for citations to end-of-document sources (footnotes, reference links, a numbered References list), one check each. The sources are sent with the paragraphs that cite them. 0 turns citation checks off.
     default: "10"
   max-credits:
     description: Most Lenz credits one run may spend, across all files. 0 means no cap. Reviews are capped to what is left, and no new call starts once it is spent.
