@@ -17,6 +17,15 @@ All notable changes to this action. Versions follow [semantic versioning](https:
 ### Removed
 - The standalone citation check (`POST /check`, verifier `citation`).
 
+### Fixed
+- Push mode: re-running the same push updated nothing and added a second, near-identical comment to the branch's issue (or the commit). Each push's report now carries the pushed commit, and a re-run edits that comment.
+- Push mode: the report said its cached verdicts were reused "from earlier runs on this PR"; it now says "from earlier pushes to this branch".
+- What Lenz found past a review's budget (`unchecked[]`) was dropped without a word, which read as a pass. It is now listed as *Not checked*, with a note on the budget.
+- A citation the action sent that Lenz returned no verdict for is listed as *No verdict* (seen live with a reference-style link in a longer document).
+- When two markers name the same page (`[1]` and `[^d]`), the row shows the marker the sentence uses.
+- A pull request from a fork, which GitHub runs without secrets, failed the job with "lenz-api-key is empty". It is now skipped with a notice.
+- Push mode: the first push of a new branch showed its range as `abc1234..abc1234` (the parent was written as `abc1234~1`). The range and its compare link now name the parent commit.
+
 ## [1.3.0] - 2026-12-19
 
 ### Added

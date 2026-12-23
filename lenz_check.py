@@ -818,9 +818,9 @@ def findings_of(result: dict) -> list[dict]:
     return out
 
 
-def rows_from(result: dict, ex: Excerpt, labels: dict[str, str] | None = None) -> list[Row]:
+def rows_from(result: dict, ex: Excerpt, labels: dict[str, list[str]] | None = None) -> list[Row]:
     """Rows for the findings of a review. `labels` maps a source URL (or
-    https://doi.org/ link) to the marker the document uses for it, like [^1]."""
+    https://doi.org/ link) to the markers the document uses for it, like [^1]."""
     rows = []
     for f in findings_of(result):
         pos = (f.get("positions") or [{}])[0]
@@ -848,7 +848,10 @@ def rows_from(result: dict, ex: Excerpt, labels: dict[str, str] | None = None) -
             target = next((u for u in (read.get("url"), doi_link, cited.get("url")) if u and u in (labels or {})),
                           "") or read.get("url") or doi_link or cited.get("url") or ""
             if target:
-                source = f"[{(labels or {}).get(target) or 'source'}]({target})"
+                # Two markers can name one page ([1] and [^d]): take the one the sentence uses.
+                marks = (labels or {}).get(target) or ["source"]
+                mark = next((m for m in marks if m in statement), marks[0])
+                source = f"[{mark}]({target})"
             statement = _plain(statement)
             # What the source says, where it does not back the sentence.
             suggestion = (detail.get("snippet") or "").strip() if triage_of(f) != "ok" else ""
@@ -877,7 +880,8 @@ def _cell(s: str, limit: int = 300) -> str:
 
 
 def render(rows: list[Row], files: int, checks: int, notes: list[str] | None = None,
-           alerts: list[str] | None = None, where: str = "the changed paragraphs") -> str:
+           alerts: list[str] | None = None, where: str = "the changed paragraphs",
+           reused_from: str = "earlier runs on this PR") -> str:
     rows = sorted(rows, key=lambda r: (TRIAGE_ORDER.get(r.triage, 9), r.path, r.line or 0))
     count = {t: sum(r.triage == t for r in rows) for t in TRIAGE_ORDER}
     reused = sum(r.cached for r in rows)
@@ -889,7 +893,7 @@ def render(rows: list[Row], files: int, checks: int, notes: list[str] | None = N
         f"**{count['fix']} to fix**, {count['review']} to review, {count['ok']} ok"
         + (f", {count['not_checked']} not checked" if count["not_checked"] else "")
         + f". Checks used: {checks}"
-        + (f" ({reused} findings reused from earlier runs on this PR, not charged again)" if reused else "")
+        + (f" ({reused} findings reused from {reused_from}, not charged again)" if reused else "")
         + ".",
         "",
     ]
@@ -975,11 +979,16 @@ def find_comment(token: str, repo: str, pr: int) -> dict | None:
     """This action's comment on the PR. Comments by anyone without write
     access are ignored, so a PR author cannot pose as the action."""
     api = os.environ.get("GITHUB_API_URL", "https://api.github.com")
+    return _find_marked(token, f"{api}/repos/{repo}/issues/{pr}/comments", MARKER)
+
+
+def _find_marked(token: str, url: str, marker: str) -> dict | None:
+    """The first trusted comment under `url` that holds `marker`, preferring the action's own."""
     found = None
     for page in range(1, 11):
-        comments = gh("GET", f"{api}/repos/{repo}/issues/{pr}/comments?per_page=100&page={page}", token) or []
+        comments = gh("GET", f"{url}?per_page=100&page={page}", token) or []
         for c in comments:
-            if MARKER in (c.get("body") or "") and _trusted(c):
+            if marker in (c.get("body") or "") and _trusted(c):
                 if (c.get("user") or {}).get("login") in TRUSTED_AUTHORS:
                     return c
                 found = found or c
@@ -1040,6 +1049,11 @@ def fit_cache(entries: dict, secret: str, limit: int) -> str:
     return ""
 
 
+def push_sha_marker(sha: str) -> str:
+    """Marks the report of one push, so a re-run updates it instead of adding another."""
+    return f"<!-- lenz-docs-check push-sha {sha} -->"
+
+
 def push_issue_body(branch: str, ref: str, cache_tag: str) -> str:
     return "\n".join([
         push_marker(ref),
@@ -1058,10 +1072,16 @@ def report_push(mode: str, report: str, needs_attention: bool, token: str, repo:
     """Post a push's findings as an issue comment (`issue`) or a commit comment (`commit`)."""
     api = os.environ.get("GITHUB_API_URL", "https://api.github.com")
     branch = ref.removeprefix("refs/heads/")
+    marker = push_sha_marker(sha)
+    report = report.rstrip() + "\n" + marker
     if mode == "commit":
         if needs_attention:
             try:
-                gh("POST", f"{api}/repos/{repo}/commits/{sha}/comments", token, {"body": report})
+                prev = _find_marked(token, f"{api}/repos/{repo}/commits/{sha}/comments", marker)
+                if prev:
+                    gh("PATCH", f"{api}/repos/{repo}/comments/{prev['id']}", token, {"body": report})
+                else:
+                    gh("POST", f"{api}/repos/{repo}/commits/{sha}/comments", token, {"body": report})
             except urllib.error.HTTPError as e:
                 warn(f"Could not comment on the commit (HTTP {e.code}). Grant `contents: write`.")
         return
@@ -1077,8 +1097,14 @@ def report_push(mode: str, report: str, needs_attention: bool, token: str, repo:
                 new["labels"] = [label]
             existing = gh("POST", f"{api}/repos/{repo}/issues", token, new)
         if needs_attention and existing:
-            gh("POST", f"{api}/repos/{repo}/issues/{existing['number']}/comments", token, {"body": report})
-            print(f"Findings posted to issue #{existing['number']}.")
+            comments = f"{api}/repos/{repo}/issues/{existing['number']}/comments"
+            prev = _find_marked(token, comments, marker)  # a re-run of the same push
+            if prev:
+                gh("PATCH", f"{api}/repos/{repo}/issues/comments/{prev['id']}", token, {"body": report})
+                print(f"Findings of this push updated in issue #{existing['number']}.")
+            else:
+                gh("POST", comments, token, {"body": report})
+                print(f"Findings posted to issue #{existing['number']}.")
     except urllib.error.HTTPError as e:
         warn(f"Could not write the findings issue (HTTP {e.code}). Grant `issues: write`.")
 
@@ -1209,6 +1235,58 @@ def visible_blocks(lines: list[str], blocks: list[list[int]], hidden: set[int]) 
     return out
 
 
+OVER_BUDGET = ("Lenz found this past the review's budget and did not check it. "
+               "Raise `max-checks` (or `max-citations`), or split the paragraph.")
+NO_VERDICT = "Lenz returned no verdict for this citation, so it was not checked. Open the link yourself."
+
+
+def unchecked_rows(result: dict, ex: Excerpt) -> list[Row]:
+    """What Lenz found but left unchecked (`unchecked[]`, past `max_checks`), so a
+    silent omission does not read as a pass."""
+    rows = []
+    for u in result.get("unchecked") or []:
+        if not isinstance(u, dict) or u.get("verifier") not in ("fact", "citation"):
+            continue
+        pos = (u.get("positions") or [{}])[0]
+        start = pos.get("start")
+        statement = (u.get("statement") or "").strip()
+        if start is None and statement:
+            found = ex.text.find(statement[:60])
+            start = found if found >= 0 else None
+        cite = u.get("citation") if u.get("verifier") == "citation" else None
+        rows.append(Row(path=ex.path, line=ex.line_at(start), triage="not_checked", verdict="Not checked",
+                        confidence="", statement=_plain(statement), rationale=OVER_BUDGET, suggestion="", url="",
+                        source=f"[source]({cite})" if cite and str(cite).startswith(("http://", "https://")) else ""))
+    return rows
+
+
+def missing_citation_rows(path: str, lines: list[str], fresh: list[list[int]], sources: dict[str, Source],
+                          content: str, found: list[Row]) -> list[Row]:
+    """A row for each citation the action sent that Lenz gave no verdict for
+    (seen live: a reference-style link skipped in a longer document)."""
+    if not sources:
+        return []
+    in_fresh = {i for b in fresh for i in b}
+    block_of = {i: tuple(b) for b in fresh for i in b}
+    cites, _, _ = find_citations(path, content, None)
+    pool = [r for r in found if r.source]  # citation rows, checked or left past the budget
+    rows = []
+    for c in cites:
+        if c.line - 1 not in in_fresh:
+            continue
+        block = block_of[c.line - 1]
+        target = c.source.url or f"https://doi.org/{c.source.doi}"
+        hit = next((r for r in pool if r.line is not None and r.line - 1 in block
+                    and (f"[{c.source.label}]" in r.source or f"({target})" in r.source)), None)
+        if hit:
+            pool.remove(hit)
+            continue
+        rows.append(Row(path=path, line=c.line, triage="not_checked", verdict="No verdict", confidence="",
+                        statement=c.statement, rationale=NO_VERDICT, suggestion="", url="",
+                        source=f"[{c.source.label}]({target})"))
+    return rows
+
+
 def check_targets(targets: list[Target], cfg: Settings, old_cache: dict) -> Outcome:
     """Send what changed in each file to Lenz, reusing cached verdicts, within
     the credit cap. Shared by pull requests, pushes and the command line."""
@@ -1304,11 +1382,24 @@ def check_targets(targets: list[Target], cfg: Settings, old_cache: dict) -> Outc
         except LenzError as e:
             failed(e, path)
             continue
-        labels = {(src.url or f"https://doi.org/{src.doi}"): src.label for src in sources.values() if src.url or src.doi}
+        labels: dict[str, list[str]] = {}
+        for src in sources.values():
+            if src.url or src.doi:
+                labels.setdefault(src.url or f"https://doi.org/{src.doi}", []).append(src.label)
         found = rows_from(result, ex, labels)
         reported = credits_of(result)
-        out.checks += len(found) if reported is None else reported
-        print(f"{path}: Lenz review {result.get('review_id')}: {len(found)} claims and citations checked.")
+        checked = len(found)
+        billed = checked if reported is None else reported  # the rows added below were not checked or billed
+        skipped = unchecked_rows(result, ex)
+        if skipped:
+            notes.append(f"`{path}`: Lenz found {len(skipped)} more claim(s) or citation(s) past the budget of "
+                         f"{cap} checks and did not check them; they are listed as not checked.")
+        found += skipped
+        if result.get("status") == "completed":
+            found += missing_citation_rows(path, lines, [b for b, _ in fresh], sources, content, found)
+        out.checks += billed
+        print(f"{path}: Lenz review {result.get('review_id')}: {checked} claims and citations checked"
+              + (f", {len(skipped)} left unchecked past the budget." if skipped else "."))
         if result.get("status") == "completed":
             if not found:
                 # Most likely a response format this version does not know; field names help a bug report.
@@ -1361,6 +1452,13 @@ def main() -> int:
     """The GitHub Action: a pull request (one PR comment) or a push (one issue per branch)."""
     key = env("LENZ_API_KEY")
     if not key:
+        event = json.load(open(os.environ["GITHUB_EVENT_PATH"])) if os.environ.get("GITHUB_EVENT_PATH") else {}
+        head_repo = ((event.get("pull_request") or {}).get("head") or {}).get("repo") or {}
+        if head_repo and head_repo.get("full_name") != os.environ.get("GITHUB_REPOSITORY"):
+            # GitHub passes no secrets to a PR from a fork: that is expected, not a failure.
+            print("::notice::Skipped: this pull request comes from a fork, and GitHub passes it no secrets "
+                  "(LENZ_API_KEY). Run the check from a branch in this repository instead.")
+            return 0
         print("::error::lenz-api-key is empty. Add a LENZ_API_KEY secret (lenz.io/api-credentials).")
         return 1
     patterns = split_list(env("FILES", "**/*.md,*.md"))
@@ -1458,10 +1556,12 @@ def main() -> int:
     where = "the whole text" if is_manual or scope == "full" else "the changed paragraphs"
     if is_push and scope != "full":
         server = os.environ.get("GITHUB_SERVER_URL", "https://github.com")
-        short = f"{base[:7]}..{head[:7]}" if base != EMPTY_TREE else head[:7]
-        where = f"the paragraphs changed by the push [{short}]({server}/{repo}/compare/{base}...{head})" \
+        shown = git("rev-parse", base).strip() if base != EMPTY_TREE else base  # `sha~1` as a commit
+        short = f"{shown[:7]}..{head[:7]}" if base != EMPTY_TREE else head[:7]
+        where = f"the paragraphs changed by the push [{short}]({server}/{repo}/compare/{shown}...{head})" \
             if base != EMPTY_TREE and repo else f"the paragraphs changed by the push `{short}`"
-    body = render(rows, len(files), out.checks, out.notes, out.alerts, where)
+    reused_from = "earlier runs on this PR" if pr else "earlier pushes to this branch" if is_push else "earlier runs"
+    body = render(rows, len(files), out.checks, out.notes, out.alerts, where, reused_from)
     if os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as fh:
             fh.write(body + "\n")

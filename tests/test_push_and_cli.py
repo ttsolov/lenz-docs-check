@@ -67,14 +67,31 @@ class Fake(BaseHTTPRequestHandler):
 
     def do_PATCH(self):
         body = self._body()
-        number = int(urlparse(self.path).path.rsplit("/", 1)[1])
+        path = urlparse(self.path).path
+        number = int(path.rsplit("/", 1)[1])
+        if "/issues/comments/" in path:  # comment ids are positions in the list, from 1
+            Fake.issue_comments[number - 1] = (Fake.issue_comments[number - 1][0], body["body"])
+            return self._json(200, {})
+        if path.startswith("/repos/o/r/comments/"):
+            Fake.commit_comments[number - 1] = (Fake.commit_comments[number - 1][0], body["body"])
+            return self._json(200, {})
         for i in Fake.issues:
             if i["number"] == number:
                 i.update(body)
         self._json(200, {})
 
+    @staticmethod
+    def _listed(pairs, owner):
+        return [{"id": n + 1, "body": b, "user": {"login": "github-actions[bot]"}, "author_association": "NONE"}
+                for n, (o, b) in enumerate(pairs) if str(o) == owner]
+
     def do_GET(self):
         url = urlparse(self.path)
+        parts = url.path.split("/")
+        if url.path.startswith("/repos/o/r/issues/") and url.path.endswith("/comments"):
+            return self._json(200, Fake._listed(Fake.issue_comments, parts[5]) if "page=1" in url.query else [])
+        if url.path.startswith("/repos/o/r/commits/") and url.path.endswith("/comments"):
+            return self._json(200, Fake._listed(Fake.commit_comments, parts[5]) if "page=1" in url.query else [])
         if url.path.startswith("/repos/o/r/commits/") and url.path.endswith("/pulls"):
             return self._json(200, Fake.pulls)
         if url.path == "/repos/o/r/issues":
@@ -452,3 +469,41 @@ def test_bad_skip_lines_regex_is_reported(server, repo, monkeypatch, capsys):
     monkeypatch.setenv("INPUT_LENZ_API_KEY", "lenz_test")
     monkeypatch.setenv("INPUT_SKIP_LINES", "(")
     assert lc.main() == 1 and "skip-lines" in capsys.readouterr().out
+
+
+def test_rerun_of_a_push_updates_its_comment_instead_of_adding_one(server, repo, tmp_path, monkeypatch):
+    # Seen live on 2026-12-23: "Re-run all jobs" added a second, near-identical comment.
+    before = run(["git", "rev-parse", "HEAD"], repo).strip()
+    after = commit(repo, {"a.md": DOC + "\nPython, the programming language, was first released in 1995.\n"})
+    push(monkeypatch, tmp_path, repo, server, before, after)
+    lc.main()
+    assert len(Fake.issue_comments) == 1 and "Checks used: 1" in Fake.issue_comments[0][1]
+    push(monkeypatch, tmp_path, repo, server, before, after)
+    lc.main()
+    assert len(Fake.issue_comments) == 1  # the same push: its comment is updated
+    report = Fake.issue_comments[0][1]
+    assert "Checks used: 0" in report and lc.push_sha_marker(after) in report
+    assert "reused from earlier pushes to this branch" in report and "on this PR" not in report
+    later = commit(repo, {"c.md": "# C\n\nJava, the programming language, was first released in 1995 too.\n"})
+    push(monkeypatch, tmp_path, repo, server, after, later)
+    lc.main()
+    assert len(Fake.issue_comments) == 2  # a new push still gets its own comment
+
+
+def test_rerun_in_commit_mode_updates_the_commit_comment(server, repo, tmp_path, monkeypatch):
+    before = run(["git", "rev-parse", "HEAD"], repo).strip()
+    after = commit(repo, {"a.md": DOC + "\nPython, the programming language, was first released in 1995.\n"})
+    for _ in range(2):
+        push(monkeypatch, tmp_path, repo, server, before, after, push_report="commit")
+        lc.main()
+    assert len(Fake.commit_comments) == 1 and Fake.commit_comments[0][0] == after
+
+
+def test_new_branch_shows_the_range_from_its_parent(server, repo, tmp_path, monkeypatch):
+    # Seen live on 2026-12-23: a new branch's report read "792abe5..792abe5".
+    parent = commit(repo, {"b.md": "# B\n\nThe Moon orbits the Earth about every 27 days.\n"})
+    after = commit(repo, {"a.md": DOC + "\nPython, the programming language, was first released in 1995.\n"})
+    push(monkeypatch, tmp_path, repo, server, lc.ZERO_SHA, after, created=True, ref="refs/heads/docs")
+    lc.main()
+    report = Fake.issue_comments[0][1]
+    assert f"[{parent[:7]}..{after[:7]}](https://github.com/o/r/compare/{parent}...{after})" in report

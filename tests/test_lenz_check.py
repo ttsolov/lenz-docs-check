@@ -358,7 +358,7 @@ def cite_rows(*findings):
          "positions": [{"start": 0, "end": 10, "text": None}],
          "citation": {"cited": {"url": "https://x"}, **f.pop("citation", {})}, **f}
         for f in findings
-    ]}, ex, {"https://x": "[1]"})
+    ]}, ex, {"https://x": ["[1]"]})
 
 
 def test_citation_verdicts_triage():
@@ -570,7 +570,10 @@ def test_unsupported_and_contradicted_citations_show_what_the_source_says(monkey
         ]
     monkeypatch.setattr(lc, "review", fake_review(sent, two))
     out = lc.check_targets([lc.Target("s.md", SHARED, None)], lc.Settings(key="k"), {})
-    assert [(r.line, r.triage, r.verdict) for r in out.rows] == [(5, "fix", "Unsupported"), (5, "fix", "Contradicted")]
+    assert [(r.line, r.triage, r.verdict) for r in out.rows] == [
+        (5, "fix", "Unsupported"), (5, "fix", "Contradicted"),
+        (3, "not_checked", "No verdict"),  # "completed in 1889 [1]" was sent, and Lenz said nothing about it
+    ]
     assert all(r.source == "[[1]](https://en.wikipedia.org/wiki/Eiffel_Tower)" for r in out.rows)
     body = lc.render(out.rows, files=1, checks=2)
     assert "**Source says:** for the 1900 fair" in body and "The page gives no height." in body
@@ -604,7 +607,7 @@ def test_the_link_shown_is_the_source_lenz_read():
         "positions": [{"start": 0, "end": 10, "text": None}],
         "citation": {"cited": {"url": "https://en.wikipedia.org/wiki/Moon", "doi": "10.1038/nature12373"},
                      "source": {"url": "https://doi.org/10.1038/nature12373", "read": "full"}},
-    }]}, ex, {"https://doi.org/10.1038/nature12373": "[^nv]", "https://en.wikipedia.org/wiki/Moon": "[moon]"})
+    }]}, ex, {"https://doi.org/10.1038/nature12373": ["[^nv]"], "https://en.wikipedia.org/wiki/Moon": ["[moon]"]})
     assert rows[0].source == "[[^nv]](https://doi.org/10.1038/nature12373)"
 
 
@@ -613,3 +616,110 @@ def test_a_dead_link_is_a_fix_with_its_reason():
     rows = cite_rows({"verdict": "Unsupported", "triage": "fix", "rationale": None,
                       "citation": {"reason": "page_not_found", "snippet": "", "source": {"read": "not_found"}}})
     assert rows[0].triage == "fix" and rows[0].rationale == "The page was not found."
+
+
+def test_what_lenz_left_unchecked_past_the_budget_is_shown_not_dropped(monkeypatch):
+    sent = []
+    def over(text):
+        a = text.index("It was built")
+        return [{"verifier": "fact", "statement": "The Eiffel Tower was completed in 1889.", "verdict": "Accurate",
+                 "triage": "ok", "positions": [{"start": text.index("The Eiffel"), "end": 10}]}]
+    def review(text, key, max_checks, timeout, sources=None):
+        sent.append(text)
+        a = text.index("It was built")
+        return {"status": "completed", "credits": {"charged": 1}, "findings": over(text), "unchecked": [
+            {"verifier": "fact", "index": 3, "statement": "It was built for the 1889 World's Fair.",
+             "positions": [{"start": a, "end": a + 10}]},
+            {"verifier": "citation", "index": 2, "statement": "It was built for the 1889 World's Fair [1].",
+             "citation": "https://en.wikipedia.org/wiki/Eiffel_Tower", "positions": [{"start": a, "end": a + 10}]},
+        ]}
+    monkeypatch.setattr(lc, "review", review)
+    out = lc.check_targets([lc.Target("s.md", SHARED, None)], lc.Settings(key="k"), {})
+    assert out.checks == 1  # only what Lenz checked is counted
+    over_budget = [r for r in out.rows if r.rationale == lc.OVER_BUDGET]
+    assert [(r.line, r.statement) for r in over_budget] == [
+        (5, "It was built for the 1889 World's Fair."), (5, "It was built for the 1889 World's Fair.")]
+    assert any("2 more claim(s) or citation(s) past the budget" in n for n in out.notes)
+    no_verdict = [r for r in out.rows if r.verdict == "No verdict"]
+    # line 3 and the first sentence of line 5 cite [1] too, and got nothing; the over-budget citation is accounted for
+    assert [r.line for r in no_verdict] == [3, 5]
+    body = lc.render(out.rows, files=1, checks=out.checks, notes=out.notes)
+    assert "past the budget" in body and "4 not checked" in body
+    assert all(r.triage == "not_checked" for r in over_budget + no_verdict)
+
+
+def test_a_citation_with_a_verdict_is_not_reported_missing(monkeypatch):
+    ex_doc = "# T\n\nThe Eiffel Tower was completed in 1889 [1].\n\n## References\n\n1. Eiffel. https://e.org/eiffel\n"
+    def review(text, key, max_checks, timeout, sources=None):
+        a = text.index("The Eiffel")
+        return {"status": "completed", "findings": [
+            {"verifier": "citation", "statement": "The Eiffel Tower was completed in 1889 [1].", "verdict": "Supported",
+             "triage": "ok", "positions": [{"start": a, "end": a + 5}], "citation": {"cited": {"url": "https://e.org/eiffel"}}}]}
+    monkeypatch.setattr(lc, "review", review)
+    out = lc.check_targets([lc.Target("t.md", ex_doc, None)], lc.Settings(key="k"), {})
+    assert [r.verdict for r in out.rows] == ["Supported"]
+
+
+def test_a_fork_pr_without_the_secret_is_skipped_not_failed(tmp_path, monkeypatch, capsys):
+    event = tmp_path / "event.json"
+    event.write_text(json.dumps({"pull_request": {"number": 3, "head": {"repo": {"full_name": "someone/fork"}}}}))
+    for k in list(os.environ):
+        if k.startswith(("INPUT_", "GITHUB_")):
+            monkeypatch.delenv(k)
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(event))
+    monkeypatch.setenv("GITHUB_REPOSITORY", "o/r")
+    assert lc.main() == 0
+    assert "comes from a fork" in capsys.readouterr().out
+
+
+def test_a_missing_key_on_our_own_pr_still_fails(tmp_path, monkeypatch, capsys):
+    event = tmp_path / "event.json"
+    event.write_text(json.dumps({"pull_request": {"number": 3, "head": {"repo": {"full_name": "o/r"}}}}))
+    for k in list(os.environ):
+        if k.startswith(("INPUT_", "GITHUB_")):
+            monkeypatch.delenv(k)
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(event))
+    monkeypatch.setenv("GITHUB_REPOSITORY", "o/r")
+    assert lc.main() == 1
+    assert "lenz-api-key is empty" in capsys.readouterr().out
+
+
+def test_fail_on_fix_blocks_a_dead_link_but_not_a_refunded_failed_check():
+    dead = cite_rows({"verdict": "Unsupported", "triage": "fix", "citation": {"reason": "page_not_found"}})
+    assert lc.gate(lc.Outcome(rows=dead), "fix") == 1
+    failed = cite_rows({"status": "failed", "failure": {"code": "upstream_unavailable"}})
+    assert lc.gate(lc.Outcome(rows=failed), "fix") == 0  # shown as "Check failed", retried next run
+    assert lc.gate(lc.Outcome(rows=failed), "none") == 0
+
+
+BG = """# Дунав
+
+Дунав е втората по дължина река в Европа след Волга [1]. Реката се влива в Черно море чрез делта в Румъния и Украйна.[^d]
+
+[^d]: https://bg.wikipedia.org/wiki/Дунав
+
+## Източници
+
+1. Дунав. Уикипедия. https://bg.wikipedia.org/wiki/Дунав
+"""
+
+
+def test_a_bulgarian_document_with_two_markers_for_one_page(monkeypatch):
+    # Shape of Lenz review aa021699 (2026-12-23): Cyrillic URLs come back as written, not percent-encoded.
+    url = "https://bg.wikipedia.org/wiki/Дунав"
+    def review(text, key, max_checks, timeout, sources=None):
+        assert "## Източници\n1. Дунав. Уикипедия." in text and "[^d]: " + url in text
+        out = []
+        for st in ("Дунав е втората по дължина река в Европа след Волга [1].",
+                   "Реката се влива в Черно море чрез делта в Румъния и Украйна.[^d]"):
+            a = text.index(st)
+            out.append({"verifier": "citation", "statement": st, "verdict": "Supported", "triage": "ok",
+                        "positions": [{"start": a, "end": a + len(st), "text": None}],
+                        "citation": {"cited": {"url": url}, "source": {"url": url, "language": "bg"}}})
+        return {"status": "completed", "findings": out}
+    monkeypatch.setattr(lc, "review", review)
+    out = lc.check_targets([lc.Target("bg.md", BG, None)], lc.Settings(key="k"), {})
+    assert [(r.line, r.source, r.statement) for r in out.rows] == [
+        (3, f"[[1]]({url})", "Дунав е втората по дължина река в Европа след Волга."),
+        (3, f"[[^d]]({url})", "Реката се влива в Черно море чрез делта в Румъния и Украйна."),
+    ]
