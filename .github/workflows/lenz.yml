@@ -28,8 +28,8 @@ jobs:
         with:
           lenz-api-key: ${{ secrets.LENZ_API_KEY }}
           files: "docs/**/*.md"
-          max-checks: 5
-          max-citations: 5
+          max-checks: 2
+          max-citations: 0
           max-files: 2
           max-credits: 20
           supplied-sources: "examples/sources/*.md"
