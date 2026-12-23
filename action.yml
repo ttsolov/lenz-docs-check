@@ -33,6 +33,9 @@ inputs:
   max-citations:
     description: Extra review checks per file for citations to end-of-document sources (footnotes, reference links, a numbered References list), one check each. The sources are sent with the paragraphs that cite them. 0 turns citation checks off.
     default: "10"
+  language:
+    description: "Language of Lenz's verdicts and suggestions. `auto` (default) answers in the draft's own language, but Lenz falls back to English for a short excerpt, so a repository written in one language should name it (an ISO 639-1 code such as `de`). Empty or `en`: English."
+    default: auto
   max-credits:
     description: Most Lenz credits one run may spend, across all files. 0 means no cap. Reviews are capped to what is left, and no new call starts once it is spent.
     default: "100"
@@ -95,6 +98,7 @@ runs:
         INPUT_MAX_FILES: ${{ inputs.max-files }}
         INPUT_MAX_CITATIONS: ${{ inputs.max-citations }}
         INPUT_MAX_CREDITS: ${{ inputs.max-credits }}
+        INPUT_LANGUAGE: ${{ inputs.language }}
         INPUT_CACHE: ${{ inputs.cache }}
         INPUT_SUPPLIED_SOURCES: ${{ inputs.supplied-sources }}
         INPUT_FAIL_ON: ${{ inputs.fail-on }}

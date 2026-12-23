@@ -450,7 +450,7 @@ def test_failed_checks_are_not_checked_and_say_the_credit_was_refunded():
 
 
 def fake_review(sent, findings=lambda text: []):
-    def review(text, key, max_checks, timeout, sources=None):
+    def review(text, key, max_checks, timeout, sources=None, language="auto"):
         sent.append({"text": text, "max_checks": max_checks})
         return {"review_id": f"r{len(sent)}", "status": "completed", "credits": {"charged": 1},
                 "findings": findings(text)}
@@ -624,7 +624,7 @@ def test_what_lenz_left_unchecked_past_the_budget_is_shown_not_dropped(monkeypat
         a = text.index("It was built")
         return [{"verifier": "fact", "statement": "The Eiffel Tower was completed in 1889.", "verdict": "Accurate",
                  "triage": "ok", "positions": [{"start": text.index("The Eiffel"), "end": 10}]}]
-    def review(text, key, max_checks, timeout, sources=None):
+    def review(text, key, max_checks, timeout, sources=None, language="auto"):
         sent.append(text)
         a = text.index("It was built")
         return {"status": "completed", "credits": {"charged": 1}, "findings": over(text), "unchecked": [
@@ -650,7 +650,7 @@ def test_what_lenz_left_unchecked_past_the_budget_is_shown_not_dropped(monkeypat
 
 def test_a_citation_with_a_verdict_is_not_reported_missing(monkeypatch):
     ex_doc = "# T\n\nThe Eiffel Tower was completed in 1889 [1].\n\n## References\n\n1. Eiffel. https://e.org/eiffel\n"
-    def review(text, key, max_checks, timeout, sources=None):
+    def review(text, key, max_checks, timeout, sources=None, language="auto"):
         a = text.index("The Eiffel")
         return {"status": "completed", "findings": [
             {"verifier": "citation", "statement": "The Eiffel Tower was completed in 1889 [1].", "verdict": "Supported",
@@ -707,7 +707,7 @@ BG = """# Дунав
 def test_a_bulgarian_document_with_two_markers_for_one_page(monkeypatch):
     # Shape of Lenz review aa021699 (2026-12-23): Cyrillic URLs come back as written, not percent-encoded.
     url = "https://bg.wikipedia.org/wiki/Дунав"
-    def review(text, key, max_checks, timeout, sources=None):
+    def review(text, key, max_checks, timeout, sources=None, language="auto"):
         assert "## Източници\n1. Дунав. Уикипедия." in text and "[^d]: " + url in text
         out = []
         for st in ("Дунав е втората по дължина река в Европа след Волга [1].",
@@ -723,3 +723,178 @@ def test_a_bulgarian_document_with_two_markers_for_one_page(monkeypatch):
         (3, f"[[1]]({url})", "Дунав е втората по дължина река в Европа след Волга."),
         (3, f"[[^d]]({url})", "Реката се влива в Черно море чрез делта в Румъния и Украйна."),
     ]
+
+
+# ------------------------------------------------------------------ budget kept in the cache, answer language
+
+
+def _over_budget_review(sent):
+    def review(text, key, max_checks, timeout, sources=None, language="auto"):
+        sent.append({"text": text, "max_checks": max_checks, "language": language})
+        a = text.index("It was built")
+        found = [{"verifier": "fact", "statement": "The Eiffel Tower was completed in 1889.", "verdict": "Accurate",
+                  "triage": "ok", "positions": [{"start": text.index("The Eiffel"), "end": 10}]}] if "The Eiffel" in text else []
+        return {"status": "completed", "credits": {"charged": len(found)}, "findings": found,
+            "unchecked": [{"verifier": "fact", "statement": "It was built for the 1889 World's Fair.",
+                           "positions": [{"start": a, "end": a + 10}]}]}
+    return review
+
+
+def test_an_over_budget_paragraph_is_not_billed_again_at_the_same_budget(monkeypatch):
+    sent = []
+    monkeypatch.setattr(lc, "review", _over_budget_review(sent))
+    first = lc.check_targets([lc.Target("s.md", SHARED, None)], lc.Settings(key="k", max_checks=5), {})
+    assert any(d.get("b") == [5, 10] for e in first.cache.values() for d in e)
+    n = len(sent)
+    again = lc.check_targets([lc.Target("s.md", SHARED, None)], lc.Settings(key="k", max_checks=5), first.cache)
+    assert len(sent) == n and again.checks == 0  # same budget: nothing sent, nothing billed
+    assert [r.statement for r in again.rows if r.over_budget] == ["It was built for the 1889 World's Fair."]
+    assert any("left unchecked past the budget on an earlier run" in x for x in again.notes)
+    assert again.cache == first.cache  # kept for the run after
+
+
+def test_a_raised_budget_sends_an_over_budget_paragraph_once_more(monkeypatch):
+    sent = []
+    monkeypatch.setattr(lc, "review", _over_budget_review(sent))
+    first = lc.check_targets([lc.Target("s.md", SHARED, None)], lc.Settings(key="k", max_checks=5), {})
+    n = len(sent)
+    raised = lc.check_targets([lc.Target("s.md", SHARED, None)], lc.Settings(key="k", max_checks=20), first.cache)
+    assert len(sent) == n + 1 and "It was built" in sent[-1]["text"]
+    assert any(d.get("b") == [20, 10] for e in raised.cache.values() for d in e)
+    # Lenz still left it past the raised budget: the next run at 20 sends nothing
+    lc.check_targets([lc.Target("s.md", SHARED, None)], lc.Settings(key="k", max_checks=20), raised.cache)
+    assert len(sent) == n + 1
+    # a lower budget never re-sends
+    lc.check_targets([lc.Target("s.md", SHARED, None)], lc.Settings(key="k", max_checks=3), raised.cache)
+    assert len(sent) == n + 1
+
+
+def test_an_over_budget_entry_cached_without_its_budget_is_retried_once(monkeypatch):
+    sent = []
+    monkeypatch.setattr(lc, "review", _over_budget_review(sent))
+    first = lc.check_targets([lc.Target("s.md", SHARED, None)], lc.Settings(key="k"), {})
+    old = {h: [{k: v for k, v in d.items() if k != "b"} for d in e] for h, e in first.cache.items()}
+    n = len(sent)
+    again = lc.check_targets([lc.Target("s.md", SHARED, None)], lc.Settings(key="k"), old)
+    assert len(sent) == n + 1  # cached by a build that kept no budget: sent once
+    lc.check_targets([lc.Target("s.md", SHARED, None)], lc.Settings(key="k"), again.cache)
+    assert len(sent) == n + 1
+
+
+def test_a_fully_checked_paragraph_keeps_no_budget(monkeypatch):
+    sent = []
+    monkeypatch.setattr(lc, "review", fake_review(sent, lambda text: [
+        {"verifier": "fact", "statement": "x", "verdict": "Accurate", "triage": "ok",
+         "positions": [{"start": text.index("The Eiffel"), "end": 10}]}]))
+    out = lc.check_targets([lc.Target("s.md", SHARED, None)], lc.Settings(key="k", max_checks=5), {})
+    assert all("b" not in d for e in out.cache.values() for d in e)
+    lc.check_targets([lc.Target("s.md", SHARED, None)], lc.Settings(key="k", max_checks=50), out.cache)
+    assert len(sent) == 1  # a raised budget re-sends only what was left unchecked
+
+
+def test_language_is_sent_and_defaults_to_the_drafts_own(monkeypatch):
+    bodies = []
+    monkeypatch.setattr(lc, "lenz", lambda method, path, key, body=None: bodies.append(body) or {
+        "status": "completed", "review_id": "r"})
+    lc.review("text", "k", 5, 10)
+    lc.review("text", "k", 5, 10, None, "de")
+    lc.review("text", "k", 5, 10, None, "")
+    assert [b.get("language") for b in bodies] == ["auto", "de", None]
+    assert [lc.language_of(v) for v in ("", "auto", "BG", " en ", "English")] == ["", "auto", "bg", "", ""]
+    sent = []
+    monkeypatch.setattr(lc, "review", _over_budget_review(sent))
+    lc.check_targets([lc.Target("s.md", SHARED, None)], lc.Settings(key="k", language="bg"), {})
+    assert sent[-1]["language"] == "bg"
+
+
+def test_span_edits_are_shown_in_the_drafts_language_before_the_rewrite():
+    sug = {"rewrite": "Musala is in the Rila mountains.",
+           "edits": [{"text": "Той се намира в планината Пирин", "replacement": "Той се намира в планината Рила"}]}
+    assert lc.suggestion_of(sug) == "\u201cТой се намира в планината Пирин\u201d \u2192 \u201cТой се намира в планината Рила\u201d"
+    assert lc.suggestion_of({"rewrite": "Fixed.", "edits": []}) == "Fixed."
+    assert lc.suggestion_of({"rewrite": None, "edits": [{"text": "", "replacement": "x"}]}) == ""
+    assert lc.suggestion_of(None) == "" and lc.suggestion_of("plain") == "plain"
+    ex = lc.excerpt_of("b.md", ["Мусала е в Пирин."], [[0]])
+    rows = lc.rows_from({"findings": [{"verifier": "fact", "statement": "Мусала е в Пирин.", "verdict": "Inaccurate",
+                                       "triage": "fix", "positions": [{"start": 0, "end": 5}],
+                                       "suggestion": {"rewrite": "Мусала е в Рила.",
+                                                      "edits": [{"text": "в Пирин", "replacement": "в Рила"}]}}]}, ex)
+    body = lc.render(rows, files=1, checks=1, notes=[])
+    assert "**Suggestion:** \u201cв Пирин\u201d \u2192 \u201cв Рила\u201d" in body
+
+
+def test_an_unsupported_language_stops_the_run_with_one_alert(monkeypatch):
+    calls = []
+    def review(text, key, max_checks, timeout, sources=None, language="auto"):
+        calls.append(text)
+        raise lc.LenzError("HTTP 422", 422, "unsupported_language", {})
+    monkeypatch.setattr(lc, "review", review)
+    out = lc.check_targets([lc.Target("a.md", SHARED, None), lc.Target("b.md", SHARED, None)],
+                           lc.Settings(key="k", language="xx"), {})
+    assert len(calls) == 1 and out.incomplete
+    assert out.alerts == ["**Lenz does not answer in the language `xx`.** Set the `language` input "
+                          "to `auto`, to another ISO 639-1 code, or leave it empty for English."]
+    assert any("`b.md`" in n for n in out.notes)
+
+
+# ------------------------------------------------------------------ text that must not vanish silently
+
+
+def _sent_texts(monkeypatch, doc, changed=None, **cfg):
+    sent = []
+    monkeypatch.setattr(lc, "review", fake_review(sent))
+    out = lc.check_targets([lc.Target("d.md", doc, changed)], lc.Settings(key="k", **cfg), {})
+    return [s["text"] for s in sent], out
+
+
+def test_front_matter_is_not_sent_even_without_a_blank_line(monkeypatch):
+    texts, _ = _sent_texts(monkeypatch, "---\ntitle: Tower\ndate: 2024-01-01\n---\n"
+                                        "The tower is 330 metres tall and was finished in 1889.\n")
+    assert texts == ["The tower is 330 metres tall and was finished in 1889."]
+    # a thematic break at the top with no closing line is not front matter
+    texts, _ = _sent_texts(monkeypatch, "---\nThe tower is 330 metres tall and was finished in 1889.\n")
+    assert "330 metres" in texts[0]
+    texts, _ = _sent_texts(monkeypatch, "---\nThe tower is 330 metres tall and was finished in 1889.\n\n---\n\nMore text.\n")
+    assert "330 metres" in texts[0]
+
+
+def test_a_paragraph_over_a_setext_underline_is_sent(monkeypatch):
+    texts, _ = _sent_texts(monkeypatch, "The tower is 330 metres tall and was finished in 1889.\n---\n\nMore.\n")
+    assert "330 metres" in texts[0]
+    # a real table with only its header row is still dropped
+    texts, _ = _sent_texts(monkeypatch, "| Height | Year |\n|---|---|\n\nThe tower is 330 metres tall and was finished in 1889.\n")
+    assert texts == ["The tower is 330 metres tall and was finished in 1889."]
+
+
+def test_a_four_backtick_fence_hides_the_fence_inside_it(monkeypatch):
+    doc = ("# T\n\n````md\n```\nThe moon is made of cheese, said nobody in 1900.\n```\n````\n\n"
+           "  ~~~\n  indented code in a list item, 1900\n  ~~~\n\n"
+           "The tower is 330 metres tall and was finished in 1889.\n")
+    texts, _ = _sent_texts(monkeypatch, doc)
+    assert texts == ["# T\n\nThe tower is 330 metres tall and was finished in 1889."]
+    assert lc.code_lines(["```", "a", "```` ", "b"]) == {0, 1, 2}  # longer closing fence closes it
+
+
+def test_prose_under_a_sources_heading_is_sent_and_loose_bullets_are_named(monkeypatch):
+    doc = ("# T\n\nThe tower is 330 metres tall and was finished in 1889 [1].\n\n## Sources\n\n"
+           "Most facts here come from the city archive, opened in 1901.\n\n"
+           "1. Tower page, https://example.org/tower\n- City archive, https://example.org/archive\n")
+    texts, out = _sent_texts(monkeypatch, doc)
+    assert "opened in 1901" in texts[0] and "1. Tower page" in texts[0]
+    assert "City archive" not in texts[0]
+    assert any("1 unnumbered line(s) under a Sources heading (from line 10)" in n for n in out.notes)
+
+
+def test_a_changed_source_nothing_cites_is_named(monkeypatch):
+    doc = ("# T\n\nThe tower is 330 metres tall and was finished in 1889 [1].\n\n## References\n\n"
+           "1. Tower page, https://example.org/tower\n2. Unused page, https://example.org/unused\n")
+    texts, out = _sent_texts(monkeypatch, doc, {8})
+    assert texts == []
+    assert any("nothing in the text cites, so not checked: [2]" in n for n in out.notes)
+
+
+def test_a_change_too_short_to_check_is_named_unless_it_is_a_heading(monkeypatch):
+    texts, out = _sent_texts(monkeypatch, "# T\n\nBuilt in 1889.\n", {3})
+    assert texts == [] and any("too short to check on its own" in n and "line 3" in n for n in out.notes)
+    texts, out = _sent_texts(monkeypatch, "# A new title\n\nBuilt in 1889.\n", {1})
+    assert texts == [] and out.notes == []

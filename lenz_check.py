@@ -51,7 +51,9 @@ RETRY_STATUS = {429, 500, 503, 504}
 # supplied_sources exist only from this version on.
 API_VERSION = "2026-10-11"
 HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
-FENCE = re.compile(r"^\s*(```|~~~)")
+FENCE_OPEN = re.compile(r"^\s*(`{3,}(?=[^`]*$)|~{3,})")
+YAML_LINE = re.compile(r"^(\s|-|#|[\w\"'.-]+\s*:(\s|$))")
+FRONT_MATTER_END = re.compile(r"^(---|\.\.\.)\s*$")
 TRIAGE_ORDER = {"fix": 0, "review": 1, "not_checked": 2, "ok": 3}
 # Verdicts of Lenz's citation verifier: does the cited source back the sentence?
 CITATION_TRIAGE = {
@@ -121,23 +123,47 @@ class Excerpt:
         return line
 
 
+def code_lines(lines: list[str]) -> set[int]:
+    """0-based indexes of lines that are not prose: fenced code blocks, fence lines
+    included, and YAML front matter at the top of the file.
+
+    A fence may be indented (inside a list item). It closes only on the same character, at least as long and with nothing
+    after it (CommonMark), so ```` can hold ``` inside it; an unclosed fence runs to the end.
+    """
+    out: set[int] = set()
+    start = 0
+    if lines and lines[0].strip() == "---":
+        end = next((i for i in range(1, len(lines)) if FRONT_MATTER_END.match(lines[i])), None)
+        # Only YAML-looking lines: a `---` rule above prose is not front matter.
+        if end is not None and all(YAML_LINE.match(x) for x in lines[1:end] if x.strip()):
+            out.update(range(end + 1))
+            start = end + 1
+    fence = ""
+    for i in range(start, len(lines)):
+        line = lines[i]
+        if fence:
+            out.add(i)
+            if re.fullmatch(rf"\s*{re.escape(fence[0])}{{{len(fence)},}}\s*", line):
+                fence = ""
+            continue
+        m = FENCE_OPEN.match(line)
+        if m:
+            fence = m.group(1)
+            out.add(i)
+    return out
+
+
 def paragraphs(lines: list[str], skip: set[int] = frozenset()) -> list[list[int]]:
     """Runs of non-blank lines, as lists of 0-based line indexes.
 
-    Fenced code blocks are left out (Lenz checks facts, not how code behaves),
-    and so are the lines in `skip`, which end a paragraph like a blank line.
+    Fenced code blocks and front matter are left out (Lenz checks facts, not how
+    code behaves), and so are the lines in `skip`, which end a paragraph like a blank line.
     """
     blocks: list[list[int]] = []
     current: list[int] = []
-    in_fence = False
+    code = code_lines(lines)
     for i, line in enumerate(lines):
-        if FENCE.match(line):
-            in_fence = not in_fence
-            if current:
-                blocks.append(current)
-                current = []
-            continue
-        if in_fence or not line.strip() or i in skip:
+        if i in code or not line.strip() or i in skip:
             if current:
                 blocks.append(current)
                 current = []
@@ -204,7 +230,9 @@ def glob_match(path: str, pattern: str) -> bool:
 
 
 def git(*args: str) -> str:
-    return subprocess.run(["git", *args], check=True, capture_output=True, text=True).stdout
+    # core.quotePath=false: a path like docs/кула.md comes back as itself, not "docs/\\320\\272…".
+    return subprocess.run(["git", "-c", "core.quotePath=false", *args], check=True, capture_output=True,
+                          text=True, encoding="utf-8", errors="replace").stdout
 
 
 def changed_markdown(revs: list[str], patterns: list[str], exclude: list[str] = ()) -> list[str]:
@@ -213,8 +241,28 @@ def changed_markdown(revs: list[str], patterns: list[str], exclude: list[str] = 
     `revs` is `[base...head]` for a PR (what the branch changed since it left
     its base), `[before, after]` for a push and `[ref]` for the working tree.
     """
-    out = git("diff", "--name-only", "--diff-filter=AM", *revs)
-    return matching(out.splitlines(), patterns, exclude)
+    # Renamed files count too (status R): moved and edited, they were skipped before.
+    RENAMED.clear()
+    fields = git("diff", "--name-status", "-z", "--find-renames", "--diff-filter=AMR", *revs).split("\0")
+    names, i = [], 0
+    while i < len(fields) and fields[i]:
+        if fields[i].startswith("R"):
+            RENAMED[fields[i + 2]] = fields[i + 1]
+            names.append(fields[i + 2])
+            i += 3
+        else:
+            names.append(fields[i + 1])
+            i += 2
+    return matching(names, patterns, exclude)
+
+
+RENAMED: dict[str, str] = {}  # new path -> old path, from the last changed_markdown()
+
+
+def diff_of(revs: list[str], path: str) -> str:
+    """`git diff -U0` of one file; for a renamed file, against its old path, so
+    only the lines it changed count as changed."""
+    return git("diff", "-U0", "--find-renames", *revs, "--", *([RENAMED[path]] if path in RENAMED else []), path)
 
 
 def matching(paths: list[str], patterns: list[str], exclude: list[str] = ()) -> list[str]:
@@ -244,6 +292,7 @@ SOURCE_HEADINGS = {
 HEADING = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
 FOOTNOTE_DEF = re.compile(r"^ {0,3}\[\^([^\]\s]+)\]:\s*(.*)$")
 LINK_DEF = re.compile(r"^ {0,3}\[([^\]^][^\]]*)\]:\s*(\S.*)$")
+UNNUMBERED = re.compile(r"^\s*[-*+]\s+\S")
 LIST_ENTRY = re.compile(r"^\s*(?:[-*+]\s+)?(?:\[(\d+)\]|(\d+)[.)])\s+(.*)$")
 URL = re.compile(r"https?://[^\s<>\"'\]]+")
 DOI = re.compile(r"\b(10\.\d{4,9}/[^\s<>\"'\]]+)")
@@ -297,14 +346,12 @@ def find_sources(lines: list[str]) -> tuple[dict[str, Source], set[int]]:
     of every line that belongs to them, so they are not sent as prose."""
     sources: dict[str, Source] = {}
     skip: set[int] = set()
-    in_fence = False
+    code = code_lines(lines)
     section_level = 0  # >0 while inside a sources section
     position = 0  # list position inside the section, for lists numbered 1. 1. 1.
     last: Source | None = None
     for i, line in enumerate(lines):
-        if FENCE.match(line):
-            in_fence = not in_fence
-        if in_fence:
+        if i in code:
             last = None
             continue
         h = HEADING.match(line)
@@ -338,8 +385,10 @@ def find_sources(lines: list[str]) -> tuple[dict[str, Source], set[int]]:
             skip.add(i)
             continue
         if section_level:
-            skip.add(i)
             m = LIST_ENTRY.match(line)
+            if not m and not UNNUMBERED.match(line):
+                continue  # prose under a Sources heading is sent like any paragraph
+            skip.add(i)
             position += 1
             if m:
                 number = m.group(1) or m.group(2)
@@ -580,8 +629,11 @@ def _wait(job: dict, kind: str, poll_path: str, key: str, timeout: int) -> dict:
     raise LenzError(f"Lenz {kind} {job_id} did not finish in {timeout}s", code="timeout")
 
 
-def review(text: str, key: str, max_checks: int, timeout: int, sources: list[dict] | None = None) -> dict:
+def review(text: str, key: str, max_checks: int, timeout: int, sources: list[dict] | None = None,
+           language: str = "auto") -> dict:
     body: dict = {"text": text, "max_checks": max_checks, "suggest_edits": True}
+    if language:  # omitted, Lenz answers in English whatever the draft's language
+        body["language"] = language
     if sources:
         body["supplied_sources"] = sources
     job = lenz("POST", "/review", key, body)
@@ -687,10 +739,12 @@ def decode_cache(body: str, secret: str) -> dict:
     return entries if isinstance(entries, dict) else {}
 
 
-def row_to_cache(r: "Row", first_line: int) -> dict:
+def row_to_cache(r: "Row", first_line: int, budget: list[int] | None = None) -> dict:
     d = {"t": r.triage, "v": r.verdict, "c": r.confidence, "s": r.statement[:300], "r": r.rationale[:400],
          "g": r.suggestion[:300], "u": r.url, "o": r.source}
     d = {k: v for k, v in d.items() if v}
+    if r.over_budget and budget:
+        d["b"] = budget  # [max-checks, max-citations] of the run that left it unchecked
     if r.line is not None:
         d["d"] = r.line - first_line
     return d
@@ -700,7 +754,19 @@ def row_from_cache(path: str, d: dict, first_line: int) -> "Row":
     return Row(path=path, line=first_line + d["d"] if isinstance(d.get("d"), int) else None,
                triage=d.get("t", "review"), verdict=d.get("v", ""), confidence=d.get("c", ""),
                statement=d.get("s", ""), rationale=d.get("r", ""), suggestion=d.get("g", ""),
-               url=d.get("u", ""), source=d.get("o", ""), cached=True)
+               url=d.get("u", ""), source=d.get("o", ""), cached=True,
+               over_budget="b" in d or d.get("r") == OVER_BUDGET)
+
+
+def budget_of(entry: list) -> list[int] | None:
+    """The budget a cached paragraph was checked with, when Lenz left part of it
+    unchecked past that budget; None when everything in it was checked."""
+    for d in entry:
+        if isinstance(d, dict) and ("b" in d or d.get("r") == OVER_BUDGET):
+            b = d.get("b")
+            ok = isinstance(b, list) and len(b) == 2 and all(isinstance(x, int) for x in b)
+            return b if ok else [0, 0]  # an entry from before budgets were kept: retry it once
+    return None
 
 
 # --------------------------------------------------------------------------- report
@@ -718,6 +784,7 @@ class Row:
     suggestion: str
     url: str
     source: str = ""  # Markdown link to the cited source, for citation checks
+    over_budget: bool = False  # Lenz found it past the review's budget and did not check it
     cached: bool = False  # reused from an earlier run on this PR, not charged again
     failed: bool = False  # Lenz could not finish this check and refunded it; never cached
 
@@ -818,6 +885,18 @@ def findings_of(result: dict) -> list[dict]:
     return out
 
 
+def suggestion_of(sug) -> str:
+    """Lenz's suggested fix. The span edits come first: they quote the draft and
+    stay in its language. The rewrite restates the claim on its own."""
+    if not isinstance(sug, dict):
+        return str(sug or "").strip()
+    edits = [e for e in sug.get("edits") or [] if isinstance(e, dict) and (e.get("text") or "").strip()]
+    if edits:
+        return "; ".join(f"\u201c{e['text'].strip()}\u201d \u2192 \u201c{(e.get('replacement') or '').strip()}\u201d"
+                         for e in edits[:3])
+    return (sug.get("rewrite") or "").strip()
+
+
 def rows_from(result: dict, ex: Excerpt, labels: dict[str, list[str]] | None = None) -> list[Row]:
     """Rows for the findings of a review. `labels` maps a source URL (or
     https://doi.org/ link) to the markers the document uses for it, like [^1]."""
@@ -835,7 +914,7 @@ def rows_from(result: dict, ex: Excerpt, labels: dict[str, list[str]] | None = N
         rationale = (f.get("rationale") or f.get("reason") or "").strip()
         if failure:
             rationale = failure
-        suggestion = (sug.get("rewrite") or "").strip() if isinstance(sug, dict) else str(sug).strip()
+        suggestion = suggestion_of(sug)
         source = ""
         if f.get("verifier") == "citation":
             detail = f.get("citation") if isinstance(f.get("citation"), dict) else {}
@@ -1188,6 +1267,7 @@ class Settings:
     max_citations: int = 10
     max_credits: int = 100
     timeout: int = 600
+    language: str = "auto"  # Lenz's answer language: auto (the draft's), a code like de, or "" for English
     sources: list[dict] = field(default_factory=list)
     skip_lines: re.Pattern | None = None  # lines never sent; a change only to them checks nothing
 
@@ -1228,7 +1308,10 @@ def visible_blocks(lines: list[str], blocks: list[list[int]], hidden: set[int]) 
     out = []
     for b in blocks:
         rest = [i for i in b if i not in hidden]
-        seps = [n for n, i in enumerate(rest) if TABLE_SEPARATOR.match(lines[i])]
+        # A table needs a pipe in its separator or header row; a bare `---` under a
+        # paragraph makes it a setext heading, which is sent like any paragraph.
+        seps = [n for n, i in enumerate(rest) if TABLE_SEPARATOR.match(lines[i])
+                and ("|" in lines[i] or (n and "|" in lines[rest[n - 1]]))]
         if not rest or (seps and seps[-1] == len(rest) - 1):
             continue
         out.append(rest)
@@ -1256,7 +1339,8 @@ def unchecked_rows(result: dict, ex: Excerpt) -> list[Row]:
         cite = u.get("citation") if u.get("verifier") == "citation" else None
         rows.append(Row(path=ex.path, line=ex.line_at(start), triage="not_checked", verdict="Not checked",
                         confidence="", statement=_plain(statement), rationale=OVER_BUDGET, suggestion="", url="",
-                        source=f"[source]({cite})" if cite and str(cite).startswith(("http://", "https://")) else ""))
+                        source=f"[source]({cite})" if cite and str(cite).startswith(("http://", "https://")) else "",
+                        over_budget=True))
     return rows
 
 
@@ -1287,6 +1371,12 @@ def missing_citation_rows(path: str, lines: list[str], fresh: list[list[int]], s
     return rows
 
 
+def language_of(value: str) -> str:
+    """The `language` input as Lenz takes it: `auto`, a lowercase code, or "" (English)."""
+    value = value.strip().lower()
+    return "" if value in ("", "en", "english") else value
+
+
 def check_targets(targets: list[Target], cfg: Settings, old_cache: dict) -> Outcome:
     """Send what changed in each file to Lenz, reusing cached verdicts, within
     the credit cap. Shared by pull requests, pushes and the command line."""
@@ -1308,6 +1398,10 @@ def check_targets(targets: list[Target], cfg: Settings, old_cache: dict) -> Outc
         if e.out_of_credits:
             stopped = "the Lenz account is out of credits"
             alerts.append(out_of_credits_message(e))
+        elif e.code == "unsupported_language":
+            stopped = f"Lenz does not answer in the language `{cfg.language}`"
+            alerts.append(f"**Lenz does not answer in the language `{cfg.language}`.** Set the `language` input "
+                          "to `auto`, to another ISO 639-1 code, or leave it empty for English.")
         elif e.fatal:
             stopped = f"Lenz refused the API key (HTTP {e.status})"
             alerts.append(f"**Lenz refused the API key (HTTP {e.status}).** Check the `LENZ_API_KEY` secret.")
@@ -1335,6 +1429,20 @@ def check_targets(targets: list[Target], cfg: Settings, old_cache: dict) -> Outc
             sources, skip = find_sources(lines)
             changed_keys = {k for k, src in sources.items()
                             if changed is not None and any(n in changed for n in src.lines)}
+            if changed_keys:
+                cited_anywhere = set().union(*(cited_keys(lines, b, sources) for b in paragraphs(lines, skip)))
+                orphans = sorted(sources[k].label for k in changed_keys - cited_anywhere)
+                if orphans:
+                    notes.append(f"`{path}`: changed source(s) that nothing in the text cites, so not checked: "
+                                 f"{', '.join(orphans[:10])}.")
+            # Bullets under a Sources heading with no number: nothing can cite them.
+            listed = {n for src in sources.values() for n in src.lines}
+            loose = [i for i in sorted(skip) if i + 1 not in listed and UNNUMBERED.match(lines[i])
+                     and (changed is None or i + 1 in changed)]
+            if loose:
+                notes.append(f"`{path}`: {len(loose)} unnumbered line(s) under a Sources heading (from line "
+                             f"{loose[0] + 1}) are not checked: nothing in the text cites them. Number them "
+                             "and cite them as [1], or move prose out of the list.")
             _, _, no_link = find_citations(path, content, changed)
             if no_link:
                 notes.append(f"`{path}`: cited without a URL or DOI, so Lenz may not be able to check: "
@@ -1342,7 +1450,7 @@ def check_targets(targets: list[Target], cfg: Settings, old_cache: dict) -> Outc
 
         fresh: list[tuple[list[int], str]] = []
         fresh_keys: set[str] = set()
-        reused = 0
+        reused = left_over = retried = 0
         for b in visible_blocks(lines, paragraphs(lines, skip), hidden):
             keys = cited_keys(lines, b, sources)
             if not (changed is None or any(i + 1 in changed for i in b) or keys & changed_keys):
@@ -1350,19 +1458,35 @@ def check_targets(targets: list[Target], cfg: Settings, old_cache: dict) -> Outc
             # A paragraph's verdicts also depend on the sources it cites: a changed link re-checks it.
             defs = "\0".join(sources[k].text for k in sorted(keys))
             h = cache_key("p", "\n".join(lines[i] for i in b) + ("\0" + defs if defs else ""), salt)
-            if h in old_cache:
+            budget = budget_of(old_cache[h]) if h in old_cache else None
+            # Left partly unchecked past the budget: sent again only once the budget is raised,
+            # so the same limit does not re-bill the whole paragraph on every run.
+            if budget is not None and (max_checks > budget[0] or max_citations > budget[1]):
+                retried += 1
+            elif h in old_cache:
                 new_cache[h] = old_cache[h]
-                rows += [row_from_cache(path, d, b[0] + 1) for d in old_cache[h]]
+                cached = [row_from_cache(path, d, b[0] + 1) for d in old_cache[h]]
+                left_over += sum(r.over_budget for r in cached)
+                rows += cached
                 reused += 1
-            else:
-                fresh.append((b, h))
-                fresh_keys |= keys
+                continue
+            fresh.append((b, h))
+            fresh_keys |= keys
         if reused:
             print(f"{path}: {reused} paragraph(s) unchanged since the last run, verdicts reused.")
+        if left_over:
+            notes.append(f"`{path}`: {left_over} claim(s) or citation(s) in unchanged paragraphs were left unchecked "
+                         "past the budget on an earlier run. Raise `max-checks` (or `max-citations`) to check them.")
+        if retried:
+            print(f"{path}: {retried} paragraph(s) left partly unchecked on an earlier run, sent again "
+                  "with the raised budget.")
 
         ex = excerpt_of(path, lines, [b for b, _ in fresh])
         if len(ex.text) < 40:
-            if not reused:
+            if any(lines[i].strip() and not HEADING.match(lines[i]) for b, _ in fresh for i in b):
+                notes.append(f"`{path}`: the change is too short to check on its own (under 40 characters, "
+                             f"line {fresh[0][0][0] + 1}); it was not sent.")
+            elif not reused:
                 print(f"{path}: nothing checkable changed, skipped.")
             continue
         citing = 0
@@ -1378,7 +1502,7 @@ def check_targets(targets: list[Target], cfg: Settings, old_cache: dict) -> Outc
         with_sources = f", with {len(fresh_keys)} cited source(s)" if fresh_keys else ""
         print(f"{path}: sending {len(ex.text)} characters to Lenz{with_sources} (max {cap} checks)…")
         try:
-            result = review(ex.text, key, cap, cfg.timeout, cfg.sources)
+            result = review(ex.text, key, cap, cfg.timeout, cfg.sources, cfg.language)
         except LenzError as e:
             failed(e, path)
             continue
@@ -1412,7 +1536,7 @@ def check_targets(targets: list[Target], cfg: Settings, old_cache: dict) -> Outc
             retry: set[str] = set()
             for r in found:
                 b, h = _block_for(r, fresh, lines)
-                new_cache[h].append(row_to_cache(r, b[0] + 1))
+                new_cache[h].append(row_to_cache(r, b[0] + 1, [max_checks, max_citations]))
                 if r.failed:
                     retry.add(h)
             for h in retry:
@@ -1476,7 +1600,7 @@ def main() -> int:
         return 1
     cfg = Settings(key=key, max_checks=int(env("MAX_CHECKS", "15")), max_citations=int(env("MAX_CITATIONS", "10")),
                    max_credits=int(env("MAX_CREDITS", "100")), timeout=int(env("TIMEOUT", "600")),
-                   skip_lines=skip_lines)
+                   language=language_of(env("LANGUAGE", "auto")), skip_lines=skip_lines)
 
     event = json.load(open(os.environ["GITHUB_EVENT_PATH"])) if os.environ.get("GITHUB_EVENT_PATH") else {}
     pr = event.get("pull_request") or {}
@@ -1522,7 +1646,9 @@ def main() -> int:
         return 0
     if len(files) > max_files:
         warn(f"{len(files)} files changed; checking the first {max_files} (max-files).")
-        files = files[:max_files]
+        files, over_files = files[:max_files], files[max_files:]
+    else:
+        over_files = []
 
     token = env("GITHUB_TOKEN")
     repo = os.environ.get("GITHUB_REPOSITORY", "")
@@ -1545,11 +1671,14 @@ def main() -> int:
         print(f"Sending {len(cfg.sources)} supplied source(s) with each review.")
     targets = [
         Target(path, git("show", f"{head}:{path}"),
-               None if scope == "full" else added_lines(git("diff", "-U0", *revs, "--", path)))
+               None if scope == "full" else added_lines(diff_of(revs, path)))
         for path in files
     ]
     out = check_targets(targets, cfg, old_cache)
     out.notes[:0] = source_notes
+    if over_files:
+        out.notes.append(f"Not checked because of `max-files` ({max_files}): "
+                         + ", ".join(f"`{p}`" for p in over_files[:20]) + (" …" if len(over_files) > 20 else "") + ".")
     rows = out.rows
 
     annotate(rows)
@@ -1654,6 +1783,8 @@ def cli(argv: list[str]) -> int:
     ap.add_argument("--max-citations", type=int, default=10, help="extra checks per file for citations to end-of-document sources, 0 for none (default: %(default)s)")
     ap.add_argument("--max-credits", type=int, default=30, help="most credits this run may spend, 0 for no cap (default: %(default)s)")
     ap.add_argument("--sources", default="", help="globs of files sent to Lenz as supplied sources, read from --diff REF (or HEAD)")
+    ap.add_argument("--language", default="auto", help="language of Lenz's verdicts and suggestions: auto (the "
+                    "draft's own), a code like de, or en (default: %(default)s)")
     ap.add_argument("--timeout", type=int, default=600, help="seconds to wait for each review (default: %(default)s)")
     ap.add_argument("--no-cache", action="store_true", help="do not reuse or keep verdicts")
     ap.add_argument("--json", action="store_true", help="print the findings as JSON")
@@ -1717,7 +1848,7 @@ def cli(argv: list[str]) -> int:
             return 2
         changed = None
         if revs:
-            changed = added_lines(git("diff", "-U0", *revs, "--", path))
+            changed = added_lines(diff_of(revs, path))
             if not changed and not args.staged and path in git("ls-files", "--others", "--exclude-standard", "--", path).splitlines():
                 changed = None  # a new file git does not track yet: all of it is new
         targets.append(Target(path, content, changed))
@@ -1726,7 +1857,8 @@ def cli(argv: list[str]) -> int:
         return 0
 
     cfg = Settings(key=key, max_checks=args.max_checks, max_citations=args.max_citations,
-                   max_credits=args.max_credits, timeout=args.timeout, skip_lines=skip_lines)
+                   max_credits=args.max_credits, timeout=args.timeout, language=language_of(args.language),
+                   skip_lines=skip_lines)
     notes: list[str] = []
     if args.sources:
         cfg.sources, notes = load_supplied_sources(split_list(args.sources), ref if revs and ref else "HEAD")

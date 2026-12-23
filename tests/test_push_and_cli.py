@@ -507,3 +507,32 @@ def test_new_branch_shows_the_range_from_its_parent(server, repo, tmp_path, monk
     lc.main()
     report = Fake.issue_comments[0][1]
     assert f"[{parent[:7]}..{after[:7]}](https://github.com/o/r/compare/{parent}...{after})" in report
+
+
+def test_a_non_ascii_file_name_is_checked(server, repo, monkeypatch):
+    # git quotes such names ("docs/\320\272…") unless core.quotePath is off
+    commit(repo, {"docs/кула.md": "# Кула\n\nThe Moon orbits the Earth about every 27 days.\n"})
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("LENZ_API_KEY", "lenz_test")
+    assert lc.entry(["--diff", "HEAD~1", "--no-cache"]) == 0
+    assert len(Fake.reviews) == 1 and "Moon" in Fake.reviews[0]["text"]
+    run(["git", "add", "."], repo)
+    (repo / "docs" / "кула.md").write_text("# Кула\n\nThe Moon orbits the Earth about every 27 days.\n\n"
+                                           "Python, the programming language, was first released in 1995.\n")
+    run(["git", "add", "."], repo)
+    assert cli(monkeypatch, repo, "--staged") == 0
+    assert "1995" in Fake.reviews[-1]["text"] and "Moon" not in Fake.reviews[-1]["text"]
+
+
+def test_a_moved_and_edited_file_is_checked_for_its_edits_only(server, repo, monkeypatch):
+    long = "".join(f"Paragraph {n} says nothing much, on purpose, to keep the file similar.\n\n" for n in range(12))
+    commit(repo, {"old.md": "# Old\n\n" + long})
+    run(["git", "mv", "old.md", "new.md"], repo)
+    (repo / "new.md").write_text("# Old\n\n" + long + "The Moon orbits the Earth about every 27 days.\n")
+    run(["git", "add", "."], repo)
+    run(["git", "commit", "-qm", "move"], repo)
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("LENZ_API_KEY", "lenz_test")
+    assert lc.entry(["--diff", "HEAD~1", "--no-cache"]) == 0
+    assert len(Fake.reviews) == 1
+    assert "Moon" in Fake.reviews[0]["text"] and "Paragraph 3" not in Fake.reviews[0]["text"]

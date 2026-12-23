@@ -6,7 +6,11 @@ All notable changes to this action. Versions follow [semantic versioning](https:
 
 ## [1.4.0] - 2026-12-23
 
+### Added
+- `language` (default `auto`): the language of Lenz's verdicts and suggestions. Lenz answers in English when no language is sent, so a Bulgarian document got English reasons (seen live). `auto` lets Lenz detect the language of the excerpt, but it falls back to English for a short one: name the language (for example `bg`) when a repository is written in one. An unsupported code stops the run with one alert. Verdicts already cached keep their language until their paragraph changes, or with `cache: false`. Command line: `--language`.
+
 ### Changed
+- A suggested fix shows Lenz's span edits of the draft (`"old text" → "new text"`), which are in the draft's own language, and falls back to the rewritten claim.
 - Citations to end-of-document sources are checked inside the prose review. The definitions of the sources a changed paragraph cites (footnotes, reference-style links, entries of a numbered References list, with that list's heading) are sent to `POST /review` after the paragraph, and the citation findings are read from the review. The separate `POST /check` call is gone: one call per file, and the citation is checked with the paragraph around it. Cost is unchanged, one check for a sentence's claim and one for its citation.
 - `max-citations` now adds checks for citations to a file's review (one per citation, at most 10 by default, so a review with citations may use up to 25 checks); `0` still turns citation checks off.
 - The verdict cache is per paragraph together with the sources it cites: changing a link re-checks every paragraph that cites it, claims included. A citation Lenz could not read (blocked, partly read, not found) is cached like any verdict, since retrying it would bill the whole paragraph again; set `cache: false` to retry. A check Lenz could not finish is still sent again.
@@ -20,10 +24,17 @@ All notable changes to this action. Versions follow [semantic versioning](https:
 ### Fixed
 - Push mode: re-running the same push updated nothing and added a second, near-identical comment to the branch's issue (or the commit). Each push's report now carries the pushed commit, and a re-run edits that comment.
 - Push mode: the report said its cached verdicts were reused "from earlier runs on this PR"; it now says "from earlier pushes to this branch".
-- What Lenz found past a review's budget (`unchecked[]`) was dropped without a word, which read as a pass. It is now listed as *Not checked*, with a note on the budget.
+- What Lenz found past a review's budget (`unchecked[]`) was dropped without a word, which read as a pass. It is now listed as *Not checked*, with a note on the budget. The cache keeps the budget it was found under: the next run at the same `max-checks` and `max-citations` reuses the paragraph and repeats the note, without billing it again, and a raised budget sends that paragraph once more (and only that paragraph). A budget cut by `max-credits` is not retried by raising `max-credits`; raise `max-checks` or set `cache: false`.
 - A citation the action sent that Lenz returned no verdict for is listed as *No verdict* (seen live with a reference-style link in a longer document).
 - When two markers name the same page (`[1]` and `[^d]`), the row shows the marker the sentence uses.
 - A pull request from a fork, which GitHub runs without secrets, failed the job with "lenz-api-key is empty". It is now skipped with a notice.
+- A file with a non-ASCII name (`docs/кула.md`) was skipped, and the run passed with "No changed Markdown files match": git quoted the name. Paths are now read with `core.quotePath=false`.
+- A file that was moved and edited (git status `R`) was skipped. It is now checked, for the lines it changed against its old path.
+- YAML front matter was sent to Lenz when the text started right under its closing `---`.
+- A paragraph with `---` directly under it (a setext heading) was taken for a table with only a header row and dropped. A table now needs a pipe in its header or separator row.
+- A code block in a fence of four backticks (or tildes) that held a three-backtick fence was partly sent as text. Fences now close only on the same character, at least as long.
+- Text under a Sources or Източници heading that was not a numbered entry was dropped silently. Prose there is now sent like any paragraph; unnumbered bullets, which nothing can cite, are named in a note.
+- A changed source that nothing in the text cites, a change too short to check on its own (under 40 characters, headings aside) and files past `max-files` were only mentioned in the job log, if at all. The comment now names them.
 - Push mode: the first push of a new branch showed its range as `abc1234..abc1234` (the parent was written as `abc1234~1`). The range and its compare link now name the parent commit.
 
 ## [1.3.0] - 2026-12-19
