@@ -8,7 +8,7 @@ The Danube is about 2,850 kilometres long.[^dn]
 
 [^dn]: https://en.wikipedia.org/wiki/Danube_River_length_lenz_test_missing_page
 
-[moon]: https://en.wikipedia.org/wiki/Moon
+[moon]: https://simple.wikipedia.org/wiki/Moon
 
 ## References
 
